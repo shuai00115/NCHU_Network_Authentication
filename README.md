@@ -9,6 +9,8 @@
 
 > 仅用于本人账号的合法接入，不绕过计费、限速、配额或设备限制。
 
+> **AI 辅助说明**：本项目在开发过程中使用了 AI 辅助编程（包括代码实现、协议分析整理与文档撰写）；功能结论以抓包证据、回归测试和真机验证为准。
+
 ## 项目亮点
 
 - **协议分析**：抓包确认 Srun 使用标准 **PPPoE + CHAP-MD5**，不是私有协议。非标准点集中在 43 字节的 CHAP Name：真实 CRLF、5 位十六进制的本地时间 counter、固定的 16 位 token。
@@ -185,6 +187,6 @@ WORK=./.tmp-test sh package/srun-core/test/run.sh
 <details>
 <summary>English summary</summary>
 
-An OpenWrt/LuCI toolkit for automatic NCHU Srun PPPoE authentication. Packet capture showed that login uses standard PPPoE + CHAP-MD5 with a 43-byte dynamic CHAP username: a time-based five-hex counter, a real CRLF, a 16-character token, and the realm. The project includes a pppd wrapper, an NTP time gate, a self-healing init script, a three-page LuCI app (status / config / diagnostics), IPv4→IPv6 relay support, ipk packaging with Node.js (no SDK), and a 32-scenario / 170-assertion offline regression suite. Tested on Redmi AX3000 with OpenWrt 21.02.7. For personal, legitimate campus network access only.
+An OpenWrt/LuCI toolkit for automatic NCHU Srun PPPoE authentication. Packet capture showed that login uses standard PPPoE + CHAP-MD5 with a 43-byte dynamic CHAP username: a time-based five-hex counter, a real CRLF, a 16-character token, and the realm. The project includes a pppd wrapper, an NTP time gate, a self-healing init script, a three-page LuCI app (status / config / diagnostics), IPv4→IPv6 relay support, ipk packaging with Node.js (no SDK), and a 32-scenario / 170-assertion offline regression suite. Tested on Redmi AX3000 with OpenWrt 21.02.7. Development note: AI-assisted programming was used for implementation, protocol-analysis notes and documentation; functional claims were checked against packet captures, regression tests and on-device validation. For personal, legitimate campus network access only.
 
 </details>
