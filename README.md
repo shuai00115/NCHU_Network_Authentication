@@ -1,5 +1,7 @@
 # NCHU Srun 校园网自动认证 · OpenWrt / LuCI
 
+[![regression](https://github.com/shuai00115/NCHU_Network_Authentication/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/shuai00115/NCHU_Network_Authentication/actions/workflows/tests.yml)
+
 在 OpenWrt 路由器上自动完成 NCHU 校园网 Srun 的 PPPoE 拨号，并提供 LuCI 管理页面与 ipk 分发的完整方案。
 
 **个人项目 · 2026.11–2026.12**  
