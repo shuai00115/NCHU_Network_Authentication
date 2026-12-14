@@ -1,0 +1,134 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/srun -- Srun PPPoE 认证守护：自愈 + 时间闸门 + 拨号控制
+#
+# 解决三个持久化问题：
+#   1) 固件升级 / 重装 ppp 包会覆盖 /usr/sbin/pppd，wrapper 消失 -> 开机自动重装
+#   2) 路由器没有 RTC，冷启动时间不对时拨号必然 E2531 -> 等 NTP 同步后再拨
+#   3) network.wan.auto='0' 时，由本脚本决定拨号时机，避免开机抢跑
+#
+# 用法：
+#   /etc/init.d/srun start|stop|restart|status
+# 日志：
+#   logread | grep srun
+
+START=95
+STOP=10
+
+REAL=/usr/sbin/pppd.real
+WRAPPER=/usr/sbin/pppd
+WRAPPER_SRC=/etc/srun/pppd-wrapper.sh
+ENABLED=/etc/srun.enabled
+MANUAL=/etc/srun.manual          # 存在时只对时、提示，不自动拨号
+PIDFILE=/var/run/srun-supervisor.pid
+
+TAG=srun
+MAX_WAIT=900      # 最多等待时间同步 15 分钟
+STEP=15
+
+EXTRA_COMMANDS="status heal"
+EXTRA_HELP="
+	status  查看 wrapper / 时间 / 会话状态
+	heal    立即检查并修复 wrapper
+"
+
+log() { logger -t "$TAG" -p user.notice -- "$*"; echo "[$TAG] $*"; }
+err() { logger -t "$TAG" -p user.err -- "$*"; echo "[$TAG] $*" >&2; }
+
+is_wrapper() {
+	grep -q 'Route A: pppd wrapper' "$WRAPPER" 2>/dev/null
+}
+
+time_ok() {
+	[ "$(date +%Y)" -ge 2025 ] 2>/dev/null
+}
+
+heal_wrapper() {
+	[ -f "$ENABLED" ] || { log "未启用（$ENABLED 不存在），跳过自愈"; return 0; }
+
+	if is_wrapper; then
+		log "wrapper 在位，无需修复"
+		return 0
+	fi
+
+	if [ ! -f "$WRAPPER_SRC" ]; then
+		err "wrapper 源文件 $WRAPPER_SRC 丢失，无法自愈"
+		return 1
+	fi
+
+	# 首次：把当前（原版）pppd 备份成 pppd.real
+	if [ ! -e "$REAL" ]; then
+		cp -p "$WRAPPER" "$REAL" 2>/dev/null && log "已备份原 pppd -> $REAL"
+	fi
+
+	cp "$WRAPPER_SRC" "$WRAPPER" && chmod 755 "$WRAPPER" || {
+		err "重装 wrapper 失败"
+		return 1
+	}
+	log "检测到 pppd 被覆盖，已重新安装 wrapper"
+	return 0
+}
+
+supervise() {
+	sleep 5
+	heal_wrapper || err "自愈失败，仍继续尝试拨号"
+
+	waited=0
+	while ! time_ok; do
+		if [ "$waited" -ge "$MAX_WAIT" ]; then
+			err "等待时间同步超过 ${MAX_WAIT}s（当前：$(date)），仍然拨号，可能 E2531"
+			break
+		fi
+		[ "$waited" -eq 0 ] && log "系统时间未同步（$(date)），等待 NTP..."
+		sleep $STEP
+		waited=$((waited + STEP))
+	done
+
+	time_ok && log "时间已就绪：$(date '+%Y-%m-%d %H:%M:%S %Z')"
+
+	if [ -f "$MANUAL" ]; then
+		log "手动模式（$MANUAL 存在）：不自动拨号"
+		log "现在可以手动执行：ifup wan"
+		return 0
+	fi
+
+	ifup wan 2>/dev/null
+	log "已触发 ifup wan"
+}
+
+start() {
+	log "服务启动（pid=$$）"
+	stop
+	( supervise ) >/dev/null 2>&1 &
+	echo $! > "$PIDFILE"
+}
+
+stop() {
+	[ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null
+	rm -f "$PIDFILE"
+}
+
+status() {
+	echo "--- wrapper ---"
+	if is_wrapper; then
+		echo "  /usr/sbin/pppd        : wrapper 在位"
+	else
+		echo "  /usr/sbin/pppd        : 已被覆盖（需要 heal）"
+	fi
+	echo "  /usr/sbin/pppd.real   : $([ -e "$REAL" ] && echo 存在 || echo 缺失)"
+	echo "  $WRAPPER_SRC         : $([ -f "$WRAPPER_SRC" ] && echo 存在 || echo 缺失)"
+	echo "--- 开关 ---"
+	echo "  $ENABLED             : $([ -f "$ENABLED" ] && echo 已启用 || echo 未启用)"
+	echo "  拨号模式              : $([ -f "$MANUAL" ] && echo 手动 || echo 自动)"
+	echo "  wan.auto              : $(uci -q get network.wan.auto || echo 未设置)"
+	echo "--- 时间 ---"
+	echo "  now                   : $(date '+%Y-%m-%d %H:%M:%S %Z')"
+	echo "  time_ok               : $(time_ok && echo yes || echo no)"
+	echo "--- 会话 ---"
+	ifstatus wan 2>/dev/null | grep -E '"up"|ipv4-address|"address"' | head -4
+	echo "--- 最近日志 ---"
+	logread 2>/dev/null | grep -i "$TAG" | tail -5
+}
+
+heal() {
+	heal_wrapper && log "heal 完成"
+}

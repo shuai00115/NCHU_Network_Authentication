@@ -1,0 +1,29 @@
+{
+	"luci-app-srun": {
+		"description": "Grant access to Srun campus authentication status, configuration and backend scripts",
+		"read": {
+			"ubus": {
+				"file": [ "exec", "read", "stat", "list" ],
+				"network.interface.wan": [ "status" ]
+			},
+			"uci": [ "srun" ],
+			"file": {
+				"/usr/libexec/srun/*": [ "exec" ],
+				"/etc/config/srun": [ "read" ],
+				"/tmp/srun-pppd.log": [ "read" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"file": [ "exec", "write" ],
+				"network.interface.wan": [ "up", "down" ]
+			},
+			"uci": [ "srun" ],
+			"file": {
+				"/usr/libexec/srun/*": [ "exec" ],
+				"/etc/config/srun": [ "write" ],
+				"/etc/srun.token": [ "write" ]
+			}
+		}
+	}
+}

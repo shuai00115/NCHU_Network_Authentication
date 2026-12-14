@@ -1,0 +1,68 @@
+# =============================================================================
+# /etc/config/srun -- Srun（NCHU）校园网认证配置
+#
+# 这份文件是唯一的人工配置入口；运行期文件由 /usr/libexec/srun/apply.sh 生成：
+#   /etc/srun.token    /etc/srun.realm    /etc/srun.offset
+#   /etc/srun.enabled  /etc/srun.manual
+# 修改后执行：
+#   /usr/libexec/srun/apply.sh        # 把 UCI 同步到运行期文件
+#   /etc/init.d/srun restart          # 需要重拨时
+#
+# 后端脚本（status.sh 等）在 UCI 缺项时会回落到旧文件与内置默认值，
+# 因此本文件缺项不会导致认证失败，只是「未被 UI 管理」。
+# =============================================================================
+
+config srun 'main'
+	# 总开关。0 时不改写 CHAP Name（等价于删除 /etc/srun.enabled）
+	option enabled '1'
+
+	# token 文件路径。wrapper 目前固定读取 /etc/srun.token，
+	# 改成其它路径需要 apply.sh 同步（status.sh 会给出警告）
+	option token_file '/etc/srun.token'
+
+	# 认证域：CHAP Name 形如 {S4}<counter>\r\n<token>@<realm>
+	option realm 'stu.nchu.edu.cn'
+
+	# counter 偏移量，0~961176 的十进制整数（不要写前导零：ash 会当八进制）
+	option counter_offset '411'
+
+	# 1=对时完成后自动拨号；0=手动（由 UI / init 脚本触发）
+	option autodial '0'
+
+	# 最多等待对时多少秒（无 RTC 的板子冷启动需要等 NTP）
+	option wait_seconds '900'
+
+	# 时间未就绪时是否禁止拨号（1=禁止，避免 E2531）
+	option require_time '1'
+
+	# Name 必须 43 字节（= 28 + len(realm) + 0；realm 15 字节时成立）
+	option verify_name_length '1'
+
+	# wrapper 写入的拨号记录文件（只有时间、counter、name_len，不含 token）
+	option log_file '/tmp/srun-pppd.log'
+
+	# PPPoE 所在的 network 接口名（扩展项，plan 未列出）
+	option wan_iface 'wan'
+
+config compat 'compat'
+	# 自动把 realm 的后缀写进 dnsmasq rebind_domain 白名单
+	option rebind_whitelist '1'
+
+	# 是否为「只有 AAAA 没有 A」的校内站点启用 IPv4->IPv6 中继
+	option relay_enabled '1'
+
+	# 中继地址块基址：第 i 个域名占用 base+(i-1)
+	# 只有一个域名时就是 192.168.1.53；必须避开 DHCP 池
+	option relay_base_ip '192.168.1.53'
+
+	# 中继绑定地址的接口（扩展项）
+	option relay_iface 'br-lan'
+
+	# 中继监听端口（扩展项）
+	option relay_ports '80 443'
+
+	# 解析 AAAA 用的校内 DNS（扩展项，绕开本机 dnsmasq 的 address 覆盖）
+	option relay_resolver '10.1.1.1'
+
+	# 每行一个域名；只放「没有 A 记录」的站点
+	list relay_domain 'www.nchu.edu.cn'

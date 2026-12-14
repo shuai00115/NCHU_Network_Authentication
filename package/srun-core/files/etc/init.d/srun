@@ -1,0 +1,127 @@
+#!/bin/sh /etc/rc.common
+# =============================================================================
+# /etc/init.d/srun -- Srun PPPoE 认证守护（对时闸门 + wrapper 自愈 + 拨号时机）
+#
+# 与旧版的唯一区别：参数全部改从 UCI（/etc/config/srun）读，不再硬编码。
+#   enabled       总开关（0 时不自愈、不拨号）
+#   require_time  时间未就绪是否等（0 = 不等，直接继续）
+#   wait_seconds  最多等多久（默认 900）
+#   autodial      1 = 对时后自动拨号；0 = 手动（等价于旧的 /etc/srun.manual）
+#   wan_iface     拨哪个接口（默认 wan）
+#
+# 用法：
+#   /etc/init.d/srun start|stop|restart|enable|disable
+#   /etc/init.d/srun status     查看状态（等同 status.sh --text）
+#   /etc/init.d/srun heal       一键自愈（等同 apply.sh --heal）
+#   /etc/init.d/srun dial       立即拨号（等同 dial.sh --force）
+#
+# 日志：logread | grep srun
+# =============================================================================
+
+START=95
+STOP=10
+
+EXTRA_COMMANDS="status heal dial"
+EXTRA_HELP="
+	status  查看 wrapper / 时间 / 会话状态（等同 status.sh --text）
+	heal    重装 pppd wrapper 并下发配置（等同 apply.sh --heal）
+	dial    立即拨号（等同 dial.sh --force）
+"
+
+LIB=/usr/libexec/srun/lib.sh
+[ -f "$LIB" ] && . "$LIB"
+
+TAG=srun
+PIDFILE=/var/run/srun-supervisor.pid
+STEP=15
+
+log() { logger -t "$TAG" -p user.notice -- "$*" 2>/dev/null; echo "[$TAG] $*"; }
+err() { logger -t "$TAG" -p user.err -- "$*" 2>/dev/null; echo "[$TAG] $*" >&2; }
+
+# 调 /usr/libexec/srun 下的脚本（统一输出 JSON）
+svc() {
+	local _n
+	_n=${1:-}
+	shift
+	[ -x "/usr/libexec/srun/$_n" ] || { err "缺少 /usr/libexec/srun/$_n"; return 127; }
+	SRUN_LIB="$LIB" "/usr/libexec/srun/$_n" "$@"
+}
+
+supervise() {
+	sleep 5
+
+	srun_cfg_load
+
+	if [ "$SRUN_CFG_ENABLED" != 1 ]; then
+		log "已停用（UCI enabled=0）：不自愈、不拨号"
+		return 0
+	fi
+
+	# ---- 1. wrapper 自愈 + 把 UCI 下发到 /etc/srun.*（apply.sh 幂等）----
+	_r=$(svc apply.sh --heal 2>/dev/null)
+	case "$_r" in
+		*'"ok":true'*) log "配置已下发，wrapper 已就绪" ;;
+		*) err "apply.sh --heal 失败：$_r" ;;
+	esac
+
+	# ---- 2. 对时闸门 ----
+	if [ "$SRUN_CFG_REQUIRE_TIME" = 1 ]; then
+		_waited=0
+		while ! srun_time_ok; do
+			if [ "$_waited" -ge "$SRUN_CFG_WAIT_SECONDS" ] 2>/dev/null; then
+				err "等待时间同步超过 ${SRUN_CFG_WAIT_SECONDS}s（当前：$(date)），仍然继续"
+				break
+			fi
+			[ "$_waited" -eq 0 ] && log "系统时间未同步（$(date)），等待 NTP..."
+			sleep "$STEP"
+			_waited=$((_waited + STEP))
+		done
+		srun_time_ok && log "时间已就绪：$(srun_now_ts)"
+	else
+		log "require_time=0：不等对时，直接继续（当前 $(date)）"
+	fi
+
+	# ---- 3. 拨号时机 ----
+	if [ "$SRUN_CFG_AUTODIAL" = 1 ]; then
+		log "自动模式：触发拨号（${SRUN_CFG_WAN_IFACE}）"
+		_r=$(svc dial.sh 2>/dev/null)
+		case "$_r" in
+			*'"ok":true'*) log "拨号已触发：$_r" ;;
+			*) err "拨号被拒绝：$_r" ;;
+		esac
+	else
+		log "手动模式（autodial=0）：不自动拨号"
+		log "  可用：/etc/init.d/srun dial   或状态页「立即拨号」"
+	fi
+}
+
+start() {
+	log "服务启动（pid=$$）"
+	stop
+	( supervise ) >/dev/null 2>&1 &
+	echo $! > "$PIDFILE"
+}
+
+stop() {
+	[ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null
+	rm -f "$PIDFILE"
+}
+
+status() {
+	if [ -x /usr/libexec/srun/status.sh ]; then
+		/usr/libexec/srun/status.sh --text
+	else
+		err "缺少 /usr/libexec/srun/status.sh"
+		return 1
+	fi
+}
+
+heal() {
+	svc apply.sh --heal
+	echo
+	echo "提示：配置变化后需要重拨才生效 —— /etc/init.d/srun dial"
+}
+
+dial() {
+	svc dial.sh --force
+}

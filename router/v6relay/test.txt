@@ -1,0 +1,7 @@
+for d in jwc-publish2.jwc.nchu.edu.cn newoa.nchu.edu.cn go.nchu.edu.cn portal.paas.nchu.edu.cn; do
+    echo "=== $d ==="
+    nslookup "$d" 10.1.1.1 2>&1 | grep -E 'Address [0-9]|Can.t find|NXDOMAIN'
+done
+
+curl -sS -m 5 -o /dev/null -w 'passport=%{http_code}\n' \
+     --resolve passport.nchu.edu.cn:443:10.1.89.3 https://passport.nchu.edu.cn/

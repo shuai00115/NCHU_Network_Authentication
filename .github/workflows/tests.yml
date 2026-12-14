@@ -1,0 +1,19 @@
+name: regression
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run srun-core regression suite
+        env:
+          WORK: ${{ runner.temp }}/srun-test
+        run: sh package/srun-core/test/run.sh

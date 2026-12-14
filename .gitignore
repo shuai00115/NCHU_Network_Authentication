@@ -1,0 +1,32 @@
+# captures and sensitive test artifacts
+*.pcapng
+*.pcap
+private/
+tools/windows-validation/.secrets/
+tools/windows-validation/test-log.txt
+captures/notes/
+CHAP token.txt
+执行登录脚本输出.txt
+router/manual-test/*.log
+router/diagnostics/srun-diag-*.txt
+__*
+# ipk 构建产物
+package/dist/
+
+# 整目录兜底（扩展名规则之外再加一层）
+captures/pcaps/
+router/diagnostics/*.pcap*
+
+# 本地临时文件 / 备份 / 日志
+.tmp-*/
+*.tmp
+*.bak
+*~
+*.log
+
+# 常见本地凭据文件
+.env
+.env.*
+*.pem
+*.key
+*.pfx

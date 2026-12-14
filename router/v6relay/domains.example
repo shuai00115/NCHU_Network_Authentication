@@ -1,0 +1,11 @@
+# 每行一个域名，# 后面是注释
+# 只放「只有 AAAA、没有 A」的站点；有正常 IPv4 的不要放进来
+www.nchu.edu.cn
+
+# 教务系统（把实际域名替换/补充进来）
+# jwc.nchu.edu.cn
+# jiaowu.nchu.edu.cn
+
+# 其他 IPv6-only 校内系统
+# ehall.nchu.edu.cn
+# lib.nchu.edu.cn
