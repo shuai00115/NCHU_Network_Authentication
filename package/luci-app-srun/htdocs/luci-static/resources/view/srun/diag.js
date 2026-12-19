@@ -114,7 +114,7 @@ return view.extend({
 			el('div', { class: 'cbi-section' }, [
 				el('div', { style: 'margin-bottom:0.8em' }, [ btnRun, ' ', btnBundle ]),
 				el('p', { style: 'color:#666;margin-top:0' },
-					_('检查项：wrapper 完整性、token、Name 长度、系统时间、配置下发状态、WAN、DNS 重绑定、AAAA 解析、IPv6 NAT、socat、中继监听、开机服务、最近的失败日志。')),
+					_('检查项：wrapper 完整性、原始账号/身份配置、动态 Name 长度、系统时间、配置下发状态、WAN、DNS 重绑定、AAAA 解析、IPv6 NAT、socat、中继监听、开机服务、最近的失败日志。')),
 				this.bundleBox,
 				this.body
 			])

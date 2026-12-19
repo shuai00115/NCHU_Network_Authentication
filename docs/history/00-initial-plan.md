@@ -1,5 +1,7 @@
 # 深澜 Srun PPPoE 校园网 OpenWrt 认证插件方案
 
+> **2026-12-18 再次更正**：本文是更早的初始方案存档；其中关于 `{SRUN2}`、账号逐字符 +4 以及后来补记的“16 位固定 token / 411 固定偏移”均不是现行协议结论。对 `SRunEncodeAccountV4D` 的逆向结论与准确算法见 [docs/09-windows-client-analysis-and-refactor.md](../09-windows-client-analysis-and-refactor.md)。
+
 > **2026-11-21 抓包更新：** 实际抓包显示当前 NCHU 认证使用标准 PPPoE + CHAP-MD5，但 CHAP 用户名是 `{S4}` 开头的特殊格式，**不是**本文早期假设的 `{SRUN2}` + 字符 +4。抓包02/03/04 与 Windows 实测进一步确认：16 位 token 固定，5 位 counter 是本地当天秒数 + 411（抓包04 校准）；服务器会校验 counter，固定值/旧值失败，当前值成功。因此路由器拨号前必须有正确本地时间（NTP/RTC），这是关键工程约束。请先看 [01-initial-protocol-analysis.md](../../captures/reports/01-initial-protocol-analysis.md) 和 [02-windows-validation.md](../../captures/reports/02-windows-validation.md)，再按报告结论调整方案。
 
 > 场景：NCHU 有线校园网，Windows 深澜客户端以 PPPoE 拨号认证；目标是在 OpenWrt 路由器上完成认证并共享上网。  

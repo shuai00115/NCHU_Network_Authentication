@@ -8,19 +8,19 @@
 #   status.sh --text          # 人类可读摘要（SSH 直接验证用，没有 LuCI 也能排查）
 #   status.sh --fast --text
 #
-# 约定（docs/C-PPPD-PLUGIN-PLAN.md §6）：
+# 约定（docs/09-windows-client-analysis-and-refactor.md §6）：
 #   - stdout 只有一个 JSON 对象（--text 时是纯文本）；诊断信息只写 stderr
 #   - 退出码：0 = 采集完成（即使 state=broken 也返回 0，问题放 warnings）
 #             1 = 运行环境缺失（lib.sh 不存在）；2 = 参数错误
-#   - 永不输出 token / password：token 只校验，只报长度、文件权限与原因
-#   - 不读、不拼接完整 CHAP Name：Name 长度由 realm 长度推出（28 + len(realm)）
+#   - 永不输出完整账号 / encoded / password / 完整 CHAP Name
+#   - 长度由 codec 动态推导：4 + len(counter) + 2 + 2*len(local) + 1 + len(realm)
 #
 # 状态机 state（UI 状态灯的唯一依据）：
 #   connected     已认证：WAN 已拿到 IPv4
 #   dialing       拨号中：ifstatus pending，或 60 秒内刚尝试过而会话还没建立
 #   unauth        未认证：就绪，等待拨号
 #   time_wait     等待对时：系统时间不可信，require_time 拦截拨号
-#   unconfigured  未配置：token 缺失或非法
+#   unconfigured  未配置：原始账号/身份缺失或非法（legacy_pending 不落入此状态）
 #   disabled      已停用
 #   broken        异常：wrapper 缺失/被覆盖，pppd 不会改写 Name
 # =============================================================================
@@ -81,6 +81,7 @@ add_plog_json() {
 # ============================ 1. 元信息 / 配置 ===============================
 srun_cfg_load
 
+srun_time_sample
 NOW_TS=$(srun_now_ts)
 EPOCH=$(srun_epoch)
 NOW_SOD=$(srun_sod)
@@ -102,77 +103,99 @@ ENABLED_FILE=0
 PLUGIN_VER=$(srun_pppd_plugin_ver)
 
 # ============================ 3. 时间 =======================================
+srun_time_sample
 TIME_OK=0
-srun_time_ok && TIME_OK=1
+srun_time_ok_current && TIME_OK=1
 YEAR=$(srun_year)
+NOW_DATE=${SRUN_CODEC_NOW_DATE:-}
 NTP_RUNNING=0
 pgrep -f ntpd >/dev/null 2>&1 && NTP_RUNNING=1
 SKEW_HINT=""
 
-# ============================ 4. 认证（token / counter / 上次拨号）===========
-srun_token_check
-TOKEN_OK=$SRUN_TOKEN_OK
-TOKEN_LEN=$SRUN_TOKEN_LEN
-TOKEN_MODE=$SRUN_TOKEN_MODE
-TOKEN_REASON=$SRUN_TOKEN_REASON
-
-COUNTER=$(srun_counter_now)
-NAME_LEN=$(srun_name_len)
+# ============================ 4. 认证（account）=============================
+ACCOUNT_CONFIGURED=0
+[ "$SRUN_CFG_MODE" = account ] && ACCOUNT_CONFIGURED=1
+ACCOUNT_LEN=${#SRUN_CFG_ACCOUNT}
+AUTH_OK=0
+AUTH_REASON=""
+COUNTER=""
+COUNTER_LEN=""
+ENCODED_LEN=""
+NAME_LEN=""
+EXPECTED_LEN=""
 NAME_LEN_OK=0
-if [ "$NAME_LEN" -eq "$SRUN_NAME_EXPECTED_LEN" ] 2>/dev/null && [ "$TOKEN_OK" = 1 ]; then
-	NAME_LEN_OK=1
+if srun_auth_describe; then
+	AUTH_OK=1
+	COUNTER=$SRUN_AUTH_COUNTER
+	COUNTER_LEN=$SRUN_AUTH_COUNTER_LEN
+	ENCODED_LEN=$SRUN_AUTH_ENCODED_LEN
+	NAME_LEN=$SRUN_AUTH_NAME_LEN
+	EXPECTED_LEN=$SRUN_AUTH_EXPECTED_LEN
+	[ "$NAME_LEN" = "$EXPECTED_LEN" ] && NAME_LEN_OK=1
+else
+	AUTH_REASON=$SRUN_AUTH_REASON
+	if [ "$SRUN_CFG_MODE" = legacy ]; then
+		AUTH_REASON="旧 token/offset 现场待确认迁移；当前仍由旧 wrapper 工作"
+	elif [ "$SRUN_CFG_MODE" = unconfigured ]; then
+		AUTH_REASON="原始账号尚未配置"
+	fi
 fi
 
 LAST_ATTEMPT=""
 LAST_COUNTER=""
 LAST_NAME_LEN=""
 LAST_SOD=""
+LAST_HAS_IDENTITY=0
 COUNTER_DELTA=""
 DIAL_AGE=""
 
-# /tmp/srun-pppd.log 每行： 2026-12-06 14:55:01 counter=1e7a1 name_len=43
-# （只含 counter 与长度，不含 Name 本身 —— wrapper 的写法见 route-a/pppd-wrapper.sh）
+# /tmp/srun-pppd.log 每行：
+#   2026-12-06 14:55:01 CST counter=1013 name_len=42 counter_len=4 identity=student realm=stu.nchu.edu.cn
+# 只含派生元数据，不含 Name 本身。
 if [ -r "$SRUN_CFG_LOG_FILE" ]; then
 	_last_line=$(tail -n 1 "$SRUN_CFG_LOG_FILE" 2>/dev/null)
 	if [ -n "$_last_line" ]; then
 		LAST_ATTEMPT=$(printf '%s' "$_last_line" | awk '{print $1" "$2}')
 		LAST_COUNTER=$(printf '%s' "$_last_line" | tr ' ' '\n' | sed -n 's/^counter=//p' | head -n 1)
 		LAST_NAME_LEN=$(printf '%s' "$_last_line" | tr ' ' '\n' | sed -n 's/^name_len=//p' | head -n 1)
+		case "$_last_line" in *' identity='*) LAST_HAS_IDENTITY=1 ;; esac
 	fi
 fi
 
 if [ -n "$LAST_ATTEMPT" ] && [ -n "$LAST_COUNTER" ]; then
 	LAST_HMS=${LAST_ATTEMPT#* }
 	LAST_SOD=$(srun_sod_from_hms "$LAST_HMS")
-	# 日志时间戳与「本地当前时间」同日期时，算出距今多少秒（跨午夜用 +86400 修正）
-	if [ "${LAST_ATTEMPT%% *}" = "$(date +%Y-%m-%d)" ] && srun_is_num "$LAST_SOD"; then
+	if [ "${LAST_ATTEMPT%% *}" = "$NOW_DATE" ] && srun_is_num "$LAST_SOD"; then
 		DIAL_AGE=$(( NOW_SOD - LAST_SOD ))
 		[ "$DIAL_AGE" -lt 0 ] && DIAL_AGE=$(( DIAL_AGE + 86400 ))
 	fi
-	# counter 是时间派生量：用日志时间戳 + 当前 offset 反推，与日志里的 counter 对比
-	if srun_is_num "$LAST_SOD"; then
-		_exp=$(printf '%05x' $(( LAST_SOD + $(srun_offset_norm) )))
-		case "$LAST_COUNTER" in
-			*[!0-9a-f]*) : ;;
-			*)
-				if [ "${#LAST_COUNTER}" -eq 5 ]; then
-					COUNTER_DELTA=$(( 0x$LAST_COUNTER - 0x$_exp ))
-					# wrapper 里 counter 与写日志的时间戳来自两次 date 调用，
-					# 跨秒会产生 ±1~2s 的抖动；这个量级不算问题，
-					# 否则状态页会常挂一条无害的偏差提示
-					if [ "$COUNTER_DELTA" -ge 3 ] || [ "$COUNTER_DELTA" -le -3 ]; then
-						if [ "$COUNTER_DELTA" -gt 120 ] || [ "$COUNTER_DELTA" -lt -120 ]; then
-							SKEW_HINT="上次拨号 counter=$LAST_COUNTER，按当前 counter_offset 应为 $_exp（偏差 ${COUNTER_DELTA}s）：改过 offset，或拨号后系统时间被校正过"
-							add_warn "$SKEW_HINT"
-						else
-							SKEW_HINT="上次拨号 counter=$LAST_COUNTER，应为 $_exp（偏差 ${COUNTER_DELTA}s，<2 分钟）"
+	# 只有新模型的日志才包含 identity=；旧日志不拿来与当前账号重算比较。
+	if [ "$SRUN_CFG_MODE" = account ] && [ "$LAST_HAS_IDENTITY" = 1 ] && srun_is_num "$LAST_SOD"; then
+		_lh=${LAST_HMS%%:*}; _lr=${LAST_HMS#*:}; _lm=${_lr%%:*}; _ls=${_lr#*:}
+		_ldesc=$(srun_codec_describe "$SRUN_CFG_ACCOUNT" "$SRUN_CFG_REALM" "$_lh" "$_lm" "$_ls" 2>/dev/null) || _ldesc=""
+		if [ -n "$_ldesc" ]; then
+			set -- $_ldesc
+			_exp=$2; _exp_len=$5
+			if [ -n "$LAST_NAME_LEN" ] && [ "$_exp_len" != "$LAST_NAME_LEN" ]; then
+				SKEW_HINT="上次拨号 name_len=$LAST_NAME_LEN，按当前账号/身份重算应为 $_exp_len：换过账号/身份或日志来自旧配置"
+				add_warn "$SKEW_HINT"
+			else
+				case "$LAST_COUNTER" in
+					*[!0-9a-f]*| '') : ;;
+					*)
+						COUNTER_DELTA=$(( 0x$LAST_COUNTER - 0x$_exp ))
+						if [ "$COUNTER_DELTA" -ge 3 ] || [ "$COUNTER_DELTA" -le -3 ]; then
+							if [ "$COUNTER_DELTA" -gt 120 ] || [ "$COUNTER_DELTA" -lt -120 ]; then
+								SKEW_HINT="上次拨号 counter=$LAST_COUNTER，按当前账号/身份应为 $_exp（偏差 ${COUNTER_DELTA}s）：改过配置或拨号后系统时间被校正过"
+								add_warn "$SKEW_HINT"
+							else
+								SKEW_HINT="上次拨号 counter=$LAST_COUNTER，应为 $_exp（偏差 ${COUNTER_DELTA}s，<2 分钟）"
+							fi
 						fi
-					fi
-				else
-					add_warn "拨号日志里的 counter 长度异常（$LAST_COUNTER）"
-				fi
-				;;
-		esac
+						;;
+				esac
+			fi
+		fi
 	fi
 fi
 
@@ -370,10 +393,10 @@ elif [ "$SRUN_CFG_ENABLED" != 1 ]; then
 	STATE=disabled
 	STATE_TEXT="已停用"
 	STATE_REASON="UCI enabled=0"
-elif [ "$TOKEN_OK" != 1 ]; then
+elif [ "$SRUN_CFG_MODE" != legacy ] && { [ "$SRUN_CFG_MODE" != account ] || [ "$AUTH_OK" != 1 ]; }; then
 	STATE=unconfigured
-	STATE_TEXT="未配置：token 不可用"
-	STATE_REASON="$TOKEN_REASON"
+	STATE_TEXT="未配置：原始账号/身份不可用"
+	STATE_REASON="$AUTH_REASON"
 elif [ "$WAN_UP" = 1 ]; then
 	STATE=connected
 	STATE_TEXT="已连接（已认证）"
@@ -416,10 +439,18 @@ if [ "$TEXT" = 1 ]; then
 	printf '  %-10s %s\n' "NTP 进程" "$([ "$NTP_RUNNING" = 1 ] && echo 运行中 || echo 未运行)"
 	[ -n "$SKEW_HINT" ] && printf '  %-10s %s\n' "counter 校验" "$SKEW_HINT"
 	printf '\n-- 认证 --\n'
-	printf '  %-10s %s\n' "当前 counter" "$COUNTER（= $NOW_SOD s + offset $(srun_offset_raw)）"
-	printf '  %-10s %s\n' "Name 长度" "$NAME_LEN（期望 $SRUN_NAME_EXPECTED_LEN）$([ "$NAME_LEN_OK" = 1 ] && echo OK || echo 不符)"
-	printf '  %-10s %s\n' "realm" "$SRUN_CFG_REALM"
-	printf '  %-10s %s\n' "token" "$([ "$TOKEN_OK" = 1 ] && echo "OK（$TOKEN_LEN 字节，权限 ${TOKEN_MODE:-?}）" || echo "不可用：$TOKEN_REASON")"
+	if [ "$AUTH_OK" = 1 ]; then
+		printf '  %-10s %s\n' "当前 counter" "$COUNTER（hex 长度 $COUNTER_LEN）"
+		printf '  %-10s %s\n' "Name 长度" "$NAME_LEN（期望 $EXPECTED_LEN）OK"
+		printf '  %-10s %s\n' "encoded 长度" "$ENCODED_LEN（内容不显示）"
+		printf '  %-10s %s\n' "账号" "已配置：${ACCOUNT_LEN} 字节（内容不显示）"
+	elif [ "$SRUN_CFG_MODE" = legacy ]; then
+		printf '  %-10s %s\n' "模型" "旧 token/offset 现场待确认迁移（当前仍由旧 wrapper 工作）"
+	else
+		printf '  %-10s %s\n' "账号编码" "不可用：$AUTH_REASON"
+	fi
+	printf '  %-10s %s\n' "identity" "$SRUN_CFG_IDENTITY"
+	printf '  %-10s %s%s\n' "realm" "$SRUN_CFG_REALM" "$([ -n "$SRUN_CFG_REALM_OVERRIDE" ] && echo '（override）')"
 	if [ -n "$LAST_ATTEMPT" ]; then
 		printf '  %-10s %s counter=%s name_len=%s%s\n' "上次拨号" "$LAST_ATTEMPT" "${LAST_COUNTER:-?}" "${LAST_NAME_LEN:-?}" \
 			"$([ -n "$DIAL_AGE" ] && echo "（${DIAL_AGE}s 前）")"
@@ -476,19 +507,23 @@ cat <<EOF
   "state_reason": $(srun_json_str "$STATE_REASON"),
   "enabled": $(srun_json_bool "$SRUN_CFG_ENABLED"),
   "dial_mode": $(srun_json_str "$DIAL_MODE"),
+  "model": $(srun_json_str "$SRUN_CFG_MODE"),
   "apply": {
     "needed": $(srun_json_bool "$APPLY_NEEDED"),
     "reasons": [ $APPLY_JSON ]
   },
   "config": {
     "source": $(srun_json_str "$SRUN_CFG_SOURCE"),
+    "mode": $(srun_json_str "$SRUN_CFG_MODE"),
+    "identity": $(srun_json_str "$SRUN_CFG_IDENTITY"),
     "realm": $(srun_json_str "$SRUN_CFG_REALM"),
-    "counter_offset": $(srun_json_str "$SRUN_CFG_OFFSET_RAW"),
+    "realm_override": $(srun_json_str "$SRUN_CFG_REALM_OVERRIDE"),
+    "account_configured": $(srun_json_bool "$ACCOUNT_CONFIGURED"),
+    "account_len": $(srun_json_num "$ACCOUNT_LEN"),
+    "legacy_pending": $(srun_json_bool "$SRUN_CFG_LEGACY_PENDING"),
     "autodial": $(srun_json_bool "$SRUN_CFG_AUTODIAL"),
     "require_time": $(srun_json_bool "$SRUN_CFG_REQUIRE_TIME"),
     "wait_seconds": $(srun_json_num "$SRUN_CFG_WAIT_SECONDS"),
-    "verify_name_length": $(srun_json_bool "$SRUN_CFG_VERIFY_NAME_LENGTH"),
-    "token_file": $(srun_json_str "$SRUN_CFG_TOKEN_FILE"),
     "log_file": $(srun_json_str "$SRUN_CFG_LOG_FILE"),
     "wan_iface": $(srun_json_str "$WAN_IFACE")
   },
@@ -515,14 +550,14 @@ cat <<EOF
     "skew_hint": $(srun_json_str "$SKEW_HINT")
   },
   "auth": {
+    "ok": $(srun_json_bool "$AUTH_OK"),
+    "reason": $(srun_json_str "$AUTH_REASON"),
     "counter": $(srun_json_str "$COUNTER"),
+    "counter_hex_len": $(srun_json_num "$COUNTER_LEN"),
     "name_len": $(srun_json_num "$NAME_LEN"),
-    "expected_len": $SRUN_NAME_EXPECTED_LEN,
+    "expected_len": $(srun_json_num "$EXPECTED_LEN"),
     "name_len_ok": $(srun_json_bool "$NAME_LEN_OK"),
-    "token_ok": $(srun_json_bool "$TOKEN_OK"),
-    "token_len": $(srun_json_num "$TOKEN_LEN"),
-    "token_mode": $(srun_json_str "$TOKEN_MODE"),
-    "token_reason": $(srun_json_str "$TOKEN_REASON"),
+    "encoded_len": $(srun_json_num "$ENCODED_LEN"),
     "last_attempt": $(srun_json_str "$LAST_ATTEMPT"),
     "last_counter": $(srun_json_str "$LAST_COUNTER"),
     "last_name_len": $(srun_json_num "$LAST_NAME_LEN"),

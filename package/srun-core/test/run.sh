@@ -6,7 +6,7 @@
 #   WORK=./x sh run.sh        # /tmp 不可写时（例如 Windows）
 #   KEEP=1 sh run.sh          # 保留夹具目录便于翻看
 #
-# 覆盖：7 种状态 + 中继正常/未应用 + token 脱敏 + 日志 skew + --fast + --text
+# 覆盖：7 种状态 + 中继 + account 动态长度 + 脱敏 + 日志 skew + --fast + --text
 # =============================================================================
 
 TESTDIR=$(cd "$(dirname "$0")" && pwd)
@@ -14,6 +14,9 @@ FILES=$(cd "$TESTDIR/../files" && pwd)
 ACTDIR=$FILES/usr/libexec/srun
 LIB=$ACTDIR/lib.sh
 STATUS=$ACTDIR/status.sh
+CODEC=$ACTDIR/codec.sh
+ROOT=$(cd "$TESTDIR/../../.." && pwd)
+WRAPPER=$ROOT/router/route-a/pppd-wrapper.sh
 
 WORK=${WORK:-${TMPDIR:-/tmp}/srun-test}
 KEEP=${KEEP:-0}
@@ -23,6 +26,9 @@ SC=''
 
 [ -f "$LIB" ] || { printf 'missing %s\n' "$LIB" >&2; exit 1; }
 [ -f "$STATUS" ] || { printf 'missing %s\n' "$STATUS" >&2; exit 1; }
+[ -f "$CODEC" ] || { printf 'missing %s\n' "$CODEC" >&2; exit 1; }
+[ -f "$WRAPPER" ] || { printf 'missing %s\n' "$WRAPPER" >&2; exit 1; }
+. "$CODEC"
 mkdir -p "$WORK" || { printf 'cannot create %s\n' "$WORK" >&2; exit 1; }
 
 # ------------------------------------------------------------------ 小工具
@@ -68,15 +74,20 @@ new_case() { # new_case <name>
 	rm -rf "$D"
 	mkdir -p "$D/uci" "$D/etc" "$D/tmp" "$D/mock" "$D/sbin" "$D/config"
 	: > "$D/config/srun"
+	TEST_NOW='2026-12-18 01:02:03'
+	TEST_EPOCH=1797526923
+	ACCOUNT_UNDER_TEST=20230001
+	ENCODED_UNDER_TEST=3634363734343435
+	IDENTITY_UNDER_TEST=student
+	REALM_UNDER_TEST=stu.nchu.edu.cn
 	uci_set srun.main srun
 	uci_set srun.main.enabled 1
-	uci_set srun.main.token_file "$D/etc/srun.token"
-	uci_set srun.main.realm stu.nchu.edu.cn
-	uci_set srun.main.counter_offset 411
+	uci_set srun.main.account $ACCOUNT_UNDER_TEST
+	uci_set srun.main.identity $IDENTITY_UNDER_TEST
+	uci_set srun.main.realm_override ''
 	uci_set srun.main.autodial 0
 	uci_set srun.main.wait_seconds 900
 	uci_set srun.main.require_time 1
-	uci_set srun.main.verify_name_length 1
 	uci_set srun.main.log_file "$D/tmp/srun-pppd.log"
 	uci_set srun.main.wan_iface wan
 	uci_set srun.compat.relay_enabled 0
@@ -89,15 +100,15 @@ new_case() { # new_case <name>
 	uci_set dhcp.@dnsmasq[0].rebind_localhost 1
 	uci_set dhcp.lan.ra disabled
 	uci_set dhcp.lan.dhcpv6 disabled
-	put etc/srun.token 0123456789abcdef
+	put etc/srun.account "$ACCOUNT_UNDER_TEST
+"
+	put etc/srun.identity student
 	put etc/srun.realm stu.nchu.edu.cn
-	put etc/srun.offset 411
+	put etc/srun/.account-mode ''
 	put etc/srun.enabled ''
 	put etc/srun.manual ''
-	put etc/srun/pppd-wrapper.sh "#!/bin/sh
-# Route A: pppd wrapper for Srun S4.
-exec /usr/sbin/pppd.real \"\$@\"
-"
+	mkdir -p "$D/etc/srun"
+	cp "$WRAPPER" "$D/etc/srun/pppd-wrapper.sh"
 	cp "$D/etc/srun/pppd-wrapper.sh" "$D/sbin/pppd"
 	chmod 755 "$D/sbin/pppd" 2>/dev/null
 	put sbin/pppd.real binary
@@ -132,29 +143,29 @@ wan_down() {
 }
 
 # 写一条拨号日志。counter 从「同一个时间戳」推出，因此正常情况 counter_delta=0
-pppd_log() { # pppd_log [强制 counter]
+pppd_log() { # pppd_log [强制 counter] [account] [realm] [identity]
 	_forced=${1:-}
-	# 只取一次 date：counter 与时间戳必须来自同一个时间点，
-	# 否则跨秒会让 counter_delta 变成 ±1（真实 wrapper 就是两次 date，所以 status.sh
-	# 也把 ±2s 当抖动忽略）
-	_now=$(date '+%Y-%m-%d %H:%M:%S')
-	_hms=${_now#* }
-	_h=$(dec "${_hms%%:*}")
-	_rest=${_hms#*:}
-	_m=$(dec "${_rest%%:*}")
-	_s=$(dec "${_rest#*:}")
-	_sod=$(( _h * 3600 + _m * 60 + _s ))
-	if [ -n "$_forced" ]; then
-		_ctr=$_forced
-	else
-		_ctr=$(printf '%05x' $(( _sod + 411 )))
-	fi
-	put tmp/srun-pppd.log "$_now counter=$_ctr name_len=43
+	_acct=${2:-$ACCOUNT_UNDER_TEST}
+	_realm=${3:-$REALM_UNDER_TEST}
+	_id=${4:-$IDENTITY_UNDER_TEST}
+	_hms=${TEST_NOW#* }
+	_lh=$(dec "${_hms%%:*}")
+	_lr=${_hms#*:}
+	_lm=$(dec "${_lr%%:*}")
+	_ls=$(dec "${_lr#*:}")
+	_d=$(srun_codec_describe "$_acct" "$_realm" "$_lh" "$_lm" "$_ls") || { fail "pppd_log: codec 拒绝夹具"; return 1; }
+	set -- $_d
+	_exp_ctr=$2
+	_len=$5
+	if [ -n "$_forced" ]; then _ctr=$_forced; else _ctr=$_exp_ctr; fi
+	put tmp/srun-pppd.log "$TEST_NOW CST counter=$_ctr name_len=$_len counter_len=${#_ctr} identity=$_id realm=$_realm
 "
 }
 
 export_env() {
 	SRUN_LIB=$LIB
+	SRUN_CODEC=$CODEC
+	SRUN_WRAPPER_SRC_PKG=$WRAPPER
 	SRUN_ETC=$D/etc
 	SRUN_UCI_FILE=$D/config/srun
 	SRUN_TMP=$D/tmp
@@ -163,7 +174,16 @@ export_env() {
 	SRUN_PPPD_PLUGIN_DIR=$D/plugin
 	SRUN_RELAY_STATE=$D/relay-state
 	M_SC_DIR=$D
-	export SRUN_LIB SRUN_ETC SRUN_UCI_FILE SRUN_TMP SRUN_PPPD SRUN_PPPD_REAL SRUN_PPPD_PLUGIN_DIR SRUN_RELAY_STATE M_SC_DIR
+	if [ -f "$D/mock/badtime" ]; then
+		SRUN_CODEC_TEST_NOW='1970-01-01 00:00:00'
+		SRUN_CODEC_TEST_EPOCH=0
+	else
+		SRUN_CODEC_TEST_NOW=$TEST_NOW
+		SRUN_CODEC_TEST_EPOCH=$TEST_EPOCH
+	fi
+	export SRUN_WRAPPER_SRC_PKG
+	export SRUN_LIB SRUN_CODEC SRUN_ETC SRUN_UCI_FILE SRUN_TMP SRUN_PPPD SRUN_PPPD_REAL SRUN_PPPD_PLUGIN_DIR SRUN_RELAY_STATE M_SC_DIR
+	export SRUN_CODEC_TEST_NOW SRUN_CODEC_TEST_EPOCH
 }
 
 run_status() { # run_status [flags...]
@@ -208,12 +228,14 @@ capture() { # capture [flags...]：跑一次并把 JSON 落到 $D/out.json
 json_ok() {
 	check "输出以 { 开头" grep -q '^{$' "$OUT"
 	check "输出以 } 结尾" grep -q '^}$' "$OUT"
-	check "不含 token 原文" hasnt 0123456789abcdef
-	# CHAP Name 的 {S4} 段必须被整体脱敏（counter 都不能留）
-	check "不含完整 CHAP Name" hasnt '{S4}1e7a1'
+	check "不含原始账号" hasnt "$ACCOUNT_UNDER_TEST"
+	check "不含 encoded 派生值" hasnt "$ENCODED_UNDER_TEST"
+	check "不含未脱敏的 {S4} Name" hasnt_re '\{S4\}[0-9a-f]'
 }
+
 has() { grep -q -- "$1" "$OUT" 2>/dev/null; }
 hasnt() { ! grep -q -- "$1" "$OUT" 2>/dev/null; }
+hasnt_re() { ! grep -Eq -- "$1" "$OUT" 2>/dev/null; }
 
 # =============================================================== 用例
 printf '工作目录：%s\n' "$WORK"
@@ -232,9 +254,16 @@ if capture --fast; then
 	check 'wan.dns'                has '"dns": "10.1.1.1"'
 	check 'wan.uptime'             has '"uptime": 914'
 	check 'ipv6.wan_gua'           has '"wan_gua": "240e:670:d01:1200:abcd:1234:5678:9abc"'
-	check 'auth.name_len=43'       has '"name_len": 43'
-	check 'auth.counter 5 位'      grep -qE '"counter": "[0-9a-f]{5}"' "$OUT"
-	check 'token ok'               has '"token_ok": true'
+	check 'auth.name_len=42'       has '"name_len": 42'
+	check 'auth.expected_len=42'   has '"expected_len": 42'
+	check 'auth.counter=1013'      has '"counter": "1013"'
+	check 'auth.counter_hex_len=4' has '"counter_hex_len": 4'
+	check 'auth.name_len_ok'       has '"name_len_ok": true'
+	check 'auth.ok=true'           has '"ok": true'
+	check 'model=account'          has '"model": "account"'
+	check 'config.identity student' has '"identity": "student"'
+	check 'config.account_len=8'   has '"account_len": 8'
+	check 'config.account_configured' has '"account_configured": true'
 	check 'wrapper installed'      has '"installed": true'
 	check 'apply 无差异'           has '"needed": false'
 	check 'counter_delta=0'        has '"counter_delta_s": 0'
@@ -264,15 +293,17 @@ if capture --fast; then
 	check '给出告警'        has '等待对时'
 fi
 
-# 4) 未配置（缺 token）
-new_case notoken
+# 4) 未配置（缺原始账号）
+new_case noaccount
 wan_down
-rm -f "$D/etc/srun.token"
+uci_set srun.main.account ''
+rm -f "$D/etc/srun.account"
 if capture --fast; then
 	json_ok
 	check 'state=unconfigured' has '"state": "unconfigured"'
-	check 'token_ok=false'     has '"token_ok": false'
-	check 'token 原因非空'     has '"token_reason": ".*'
+	check 'auth.ok=false'      has '"auth": {'
+	check 'auth.reason 非空'   has '"reason": "原始账号尚未配置"'
+	check 'account_configured=false' has '"account_configured": false'
 fi
 
 # 5) 异常（pppd 是原版，wrapper 没装）
@@ -284,7 +315,7 @@ rm -rf "$D/etc/srun"
 if capture --fast; then
 	json_ok
 	check 'state=broken'          has '"state": "broken"'
-	check 'wrapper.how=plain'     has '"how": "plain"'
+	check 'wrapper not installed' has '"installed": false'
 	check '提示需要自愈'          has '一键自愈'
 fi
 
@@ -329,7 +360,7 @@ Address:	10.1.1.1:53
 
 Name:	www.nchu.edu.cn
 Address 1: 240e:670:d00:81::1044:2"
-put mock/logread.txt 'Sat Dec  6 15:19:12 2026 daemon.debug pppd[1]: srun CHAP name={S4}1e7a1 0123456789abcdef@stu.nchu.edu.cn sent'
+put mock/logread.txt 'Sat Dec  6 15:19:12 2026 daemon.debug pppd[1]: srun CHAP name={S4}1013@stu.nchu.edu.cn sent'
 if capture; then
 	json_ok
 	# relay[] 是紧凑输出（"key":value），其它顶层字段才是 "key": value
@@ -338,11 +369,11 @@ if capture; then
 	check 'relay listening=true' has '"listening":true'
 	check 'relay 目标 AAAA'      has '240e:670:d00:81::1044:2'
 	check '中继 IP 在位'         has '"ip_present":true'
-	check '日志脱敏 token'       has '<token>'
 	check '日志脱敏 CHAP Name'   has '{S4}<redacted>'
+	check '日志不含 encoded'     hasnt '3634363734343435'
 fi
 
-# 9) counter 与本地时间不一致（改过 offset / 时间被校正过）
+# 9) counter 与本地时间不一致（改过账号/身份或时间被校正过）
 new_case skew
 wan_up
 pppd_log 00011
@@ -363,46 +394,194 @@ if capture --text --fast; then
 	check '有姓名长度'   grep -q 'Name 长度' "$OUT"
 fi
 
+# 10b) 18:05:44 动态 5 位 counter -> 43 字节（与默认凌晨的 42 字节不同）
+new_case dusk43
+wan_up
+TEST_NOW='2026-12-18 18:05:44'; TEST_EPOCH=1797588344
+pppd_log
+if capture --fast; then
+	json_ok
+	check 'dusk name_len=43' has '"name_len": 43'
+	check 'dusk expected_len=43' has '"expected_len": 43'
+	check 'dusk counter=10000' has '"counter": "10000"'
+	check 'dusk counter_hex_len=5' has '"counter_hex_len": 5'
+	check 'dusk last_counter=10000' has '"last_counter": "10000"'
+	check 'dusk counter_delta=0' has '"counter_delta_s": 0'
+fi
+
+# 10c) 身份不同、长度也不同的动态期望（不依赖 43 常量）
+new_case teacher_early
+wan_up
+uci_set srun.main.identity teacher
+put etc/srun.identity teacher
+put etc/srun.realm nchu.edu.cn
+IDENTITY_UNDER_TEST=teacher
+REALM_UNDER_TEST=nchu.edu.cn
+pppd_log
+if capture --fast; then
+	json_ok
+	check 'teacher name_len=38' has '"name_len": 38'
+	check 'teacher expected_len=38' has '"expected_len": 38'
+	check 'teacher realm' has '"realm": "nchu.edu.cn"'
+	check 'teacher identity' has '"identity": "teacher"'
+fi
+
+new_case other_early
+wan_up
+uci_set srun.main.identity other
+put etc/srun.identity other
+put etc/srun.realm tmp
+IDENTITY_UNDER_TEST=other
+REALM_UNDER_TEST=tmp
+pppd_log
+if capture --fast; then
+	json_ok
+	check 'other name_len=30' has '"name_len": 30'
+	check 'other expected_len=30' has '"expected_len": 30'
+	check 'other realm' has '"realm": "tmp"'
+fi
+
+# 10d) 高级 realm 覆盖优先于 identity 映射
+new_case override_realm
+wan_up
+uci_set srun.main.realm_override custom.example.cn
+put etc/srun.realm custom.example.cn
+REALM_UNDER_TEST=custom.example.cn
+pppd_log
+if capture --fast; then
+	json_ok
+	check 'override realm' has '"realm": "custom.example.cn"'
+	check 'override name_len=44' has '"name_len": 44'
+	check 'override stored' has '"realm_override": "custom.example.cn"'
+fi
+
+# 10e) 不同账号：byte_sum 与 encoded 一起改变
+new_case other_account
+wan_up
+uci_set srun.main.account abc123
+put etc/srun.account abc123
+ACCOUNT_UNDER_TEST=abc123
+ENCODED_UNDER_TEST=656667353637
+pppd_log
+if capture --fast; then
+	json_ok
+	check 'abc123 counter=1047' has '"counter": "1047"'
+	check 'abc123 name_len=38' has '"name_len": 38'
+	check 'abc123 account_len=6' has '"account_len": 6'
+fi
+
+# 10f) 非法账号与旧现场的可见性
+new_case invalid_account
+wan_down
+uci_set srun.main.account 'bad account'
+put etc/srun.account 'bad account'
+ACCOUNT_UNDER_TEST='bad account'
+if capture --fast; then
+	json_ok
+	check 'invalid state=unconfigured' has '"state": "unconfigured"'
+	check 'invalid auth.ok=false' has '"auth": {'
+	check 'invalid reason' has '原始账号本地部分含非法字符'
+fi
+
+# 10g) 未确认迁移的旧现场：模式显示、旧 wrapper 保持、apply --heal 不切换
+new_case legacy_pending
+wan_up
+uci_set srun.main.account ''
+uci_set srun.main.identity student
+uci_set srun.main.counter_offset 392
+uci_set srun.main.realm stu.nchu.edu.cn
+rm -f "$D/etc/srun.account" "$D/etc/srun.identity" "$D/etc/srun/.account-mode"
+put etc/srun.token 3634363734343435
+put etc/srun.offset 392
+put etc/srun.realm stu.nchu.edu.cn
+put etc/srun/pppd-wrapper.sh '#!/bin/sh
+# Route A: pppd wrapper for Srun S4.
+exec /usr/sbin/pppd.real "$@"
+'
+cp "$D/etc/srun/pppd-wrapper.sh" "$D/sbin/pppd"
+if capture --fast; then
+	json_ok
+	check 'legacy model' has '"model": "legacy"'
+	check 'legacy pending' has '"legacy_pending": true'
+	check 'legacy not unconfigured' hasnt '"state": "unconfigured"'
+	check 'legacy state connected' has '"state": "connected"'
+	check 'legacy wrapper how' has '"how": "legacy-marker"'
+	check 'legacy apply no diff' has '"needed": false'
+	check 'legacy auth ok false' has '"ok": false'
+fi
+cp "$D/sbin/pppd.real" "$D/sbin/pppd"
+if capture_action apply.sh --heal; then
+	check 'reinstall legacy wrapper recovered' cmp -s "$D/sbin/pppd" "$D/etc/srun/pppd-wrapper.sh"
+fi
+cp "$D/sbin/pppd" "$D/sbin/pppd.before-legacy"
+cp "$D/etc/srun/pppd-wrapper.sh" "$D/etc/srun/pppd-wrapper.before-legacy"
+cp "$D/etc/srun.token" "$D/etc/srun.token.before-legacy"
+if capture_action apply.sh --heal; then
+	check 'legacy heal ok=true' has '"ok":true'
+	check 'legacy heal says pending' has '未迁移'
+	check 'legacy wrapper unchanged' cmp -s "$D/sbin/pppd" "$D/sbin/pppd.before-legacy"
+	check 'legacy source unchanged' cmp -s "$D/etc/srun/pppd-wrapper.sh" "$D/etc/srun/pppd-wrapper.before-legacy"
+	check 'legacy token unchanged' cmp -s "$D/etc/srun.token" "$D/etc/srun.token.before-legacy"
+fi
+
+# 直接填入一个新账号并保存/apply（不走旧迁移）也必须切到新版 wrapper；旧 /etc/srun 源不能复活。
+uci_set srun.main.account 20230002
+if capture_action apply.sh; then
+	check 'direct new account ok' has '"ok":true'
+	check_file "$D/etc/srun.account" '20230002'
+	check 'direct new account marker' test -f "$D/etc/srun/.account-mode"
+	check 'direct new account installs new wrapper' grep -qF 'srun_codec_build_name' "$D/sbin/pppd"
+	check 'direct new account refreshes persistent wrapper' cmp -s "$D/etc/srun/pppd-wrapper.sh" "$WRAPPER"
+	check 'direct new account persists codec' cmp -s "$D/etc/srun/codec.sh" "$CODEC"
+fi
+
 # ---------------------------------------------- apply.sh / dial.sh / hangup.sh
 action_json_ok() {
 	check "单行 JSON" grep -q '^{"ok":' "$OUT"
 }
 
-# 11) apply：UCI -> 运行期文件
+# 11) apply：UCI account/identity/realm_override -> 运行期文件
 new_case apply_sync
 wan_down
-# 注意：realm 长度会影响 CHAP Name（必须 43 字节），
-# 所以要用和 stu.nchu.edu.cn 等长的域名，否则 apply.sh 会按设计拒绝
-uci_set srun.main.realm jwc.nchu.edu.cn
-uci_set srun.main.counter_offset 300
+uci_set srun.main.account 20230002
+uci_set srun.main.identity teacher
+uci_set srun.main.realm_override ''
 uci_set srun.main.autodial 0
+ACCOUNT_UNDER_TEST=20230002
+ENCODED_UNDER_TEST=3634363734343436
+IDENTITY_UNDER_TEST=teacher
+REALM_UNDER_TEST=nchu.edu.cn
 rm -f "$D/etc/srun.manual" "$D/etc/srun.enabled"
 if capture_action apply.sh; then
 	action_json_ok
 	check 'ok=true'              has '"ok":true'
 	check '有 changed'           hasnt '"changed":[]'
-	check_file "$D/etc/srun.realm" 'jwc.nchu.edu.cn'
-	check_file "$D/etc/srun.offset" '300'
+	check_file "$D/etc/srun.account" '20230002'
+	check_file "$D/etc/srun.identity" 'teacher'
+	check_file "$D/etc/srun.realm" 'nchu.edu.cn'
+	check 'account mode marker' test -f "$D/etc/srun/.account-mode"
 	check 'enabled 已创建'       test -f "$D/etc/srun.enabled"
 	check 'manual 已创建'        test -f "$D/etc/srun.manual"
 	check 'apply 不重拨'         test ! -f "$D/mock/ifup.calls"
-	# 幂等。注意不能直接断言 changed 为空：Windows/NTFS 上 busybox chmod 不生效，
-	# 每次都会报 token「chmod 600」这一项（真机上不会）。
+	# 幂等；不要求 Windows/NTFS 上 chmod 生效。
 	if capture_action apply.sh; then
+		check '第二次不重写 account' hasnt 'srun.account'
+		check '第二次不重写 identity' hasnt 'srun.identity'
 		check '第二次不重写 realm'   hasnt 'srun.realm'
-		check '第二次不重写 offset'  hasnt 'srun.offset'
 		check '第二次不重建 manual'  hasnt 'srun.manual'
 		check '第二次不改 enabled'   hasnt 'srun.enabled'
 	fi
 fi
 
-# 12) apply：非法 offset 一个文件都不写
+# 12) apply：非法原始账号一个文件都不写（失败保留旧运行期快照）
 new_case apply_invalid
 wan_down
-uci_set srun.main.counter_offset abc
+uci_set srun.main.account 'bad account'
 if capture_action apply.sh; then
 	check 'ok=false'             has '"ok":false'
-	check_file "$D/etc/srun.offset" '411'
+	check '提示账号非法'         has '原始账号'
+	check_file "$D/etc/srun.account" '20230001'
+	check_file "$D/etc/srun.realm" 'stu.nchu.edu.cn'
 fi
 
 # 13) apply --heal：备份原版 pppd 并装回 wrapper
@@ -477,21 +656,24 @@ fi
 # 18b) apply --commit：先 commit 再下发（LuCI 保存走这条路）
 new_case apply_commit
 wan_down
-uci_set srun.main.realm jwc.nchu.edu.cn
-uci_set srun.main.counter_offset 300
+uci_set srun.main.account 20230002
+uci_set srun.main.identity teacher
 if capture_action apply.sh --commit; then
 	action_json_ok
 	check 'ok=true'              has '"ok":true'
 	check 'changed 记录 commit'  has '已提交 /etc/config/srun'
-	check_file "$D/etc/srun.realm" 'jwc.nchu.edu.cn'
-	check_file "$D/etc/srun.offset" '300'
+	check_file "$D/etc/srun.account" '20230002'
+	check_file "$D/etc/srun.identity" 'teacher'
+	check_file "$D/etc/srun.realm" 'nchu.edu.cn'
+	check 'commit srun called' grep -qx srun "$D/mock/uci.commit.calls"
+	check 'commit network called' grep -qx network "$D/mock/uci.commit.calls"
 fi
 
 # 18c) commit 失败必须报错、且不写运行期文件
 new_case apply_commit_fail
 wan_down
 put mock/uci-commit-fail ''
-uci_set srun.main.realm jwc.nchu.edu.cn
+uci_set srun.main.identity teacher
 if capture_action apply.sh --commit; then
 	check 'ok=false'             has '"ok":false'
 	check '提示 commit 失败'     has 'uci commit srun 失败'
@@ -592,22 +774,24 @@ if capture_action diag.sh; then
 	action_json_ok
 	check '没有 fail'            has '"fail":0'
 	check '含 wrapper 检查项'    has '"id":"wrapper"'
-	check '含 token 检查项'      has '"id":"token"'
+	check '含 account 检查项'    has '"id":"account"'
+	check '含 name_len 检查项'   has '"id":"name_len"'
 	check '含 relay 检查项'      has '"id":"relay_'
 	check '有 summary'           has '"summary":'
 fi
 
-# 29) diag：能定位 wrapper / token / WAN 三处故障
+# 29) diag：能定位 wrapper / 账号 / WAN 三处故障
 new_case diag_findings
 wan_down
 put sbin/pppd '#!/bin/sh
 echo real pppd'
 rm -f "$D/sbin/pppd.real"
-rm -f "$D/etc/srun.token"
+uci_set srun.main.account ''
+rm -f "$D/etc/srun.account"
 if capture_action diag.sh; then
 	action_json_ok
 	check 'wrapper 报 fail'      has '"id":"wrapper","title":"pppd wrapper","status":"fail"'
-	check 'token 报 fail'        has '"id":"token","title":"token 文件","status":"fail"'
+	check 'account 报 fail'      has '"id":"account","title":"账号配置","status":"fail"'
 	check 'wan 报 fail'          has '"id":"wan","title":"WAN 会话","status":"fail"'
 	check 'summary 有 fail'      hasnt '"fail":0'
 	check '带修复建议'           has '一键自愈'
@@ -671,9 +855,16 @@ if capture_action diag.sh; then
 	check '指出没有端口在监听'      has '没有一个端口在监听'
 fi
 
+# =============================================================== 子套件
+mkdir -p "$WORK/_suites"
+SUITES_FAILED=0
+for _suite in test-codec.sh test-wrapper.sh test-migrate.sh; do
+	WORK="$WORK/_suites" sh "$TESTDIR/$_suite" || SUITES_FAILED=$((SUITES_FAILED + 1))
+done
+
 # =============================================================== 收尾
 if [ "$KEEP" != 1 ]; then
 	rm -rf "$WORK"
 fi
-printf '\n=== %s 通过, %s 失败 ===\n' "$PASSED" "$FAILED"
-[ "$FAILED" -eq 0 ]
+printf '\n=== 主测试: %s 通过, %s 失败；子套件失败数: %s ===\n' "$PASSED" "$FAILED" "$SUITES_FAILED"
+[ "$FAILED" -eq 0 ] && [ "$SUITES_FAILED" -eq 0 ]

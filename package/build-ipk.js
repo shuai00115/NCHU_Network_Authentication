@@ -136,13 +136,13 @@ var POSTINST_LUCI = '#!/bin/sh\n' +
 var PACKAGES = [
 	{
 		name: 'srun-core',
-		version: '0.1.0-1',
+		version: '0.2.0-1',
 		section: 'net',
 		depends: 'ppp, ppp-mod-pppoe',
 		desc: 'Srun (NCHU) campus network PPPoE authentication core',
 		longdesc: [
-			'Backend: pppd wrapper, boot self-heal, time gate, dial control,',
-			'IPv4->IPv6 relay and structured diagnostics.'
+			'Backend: shared account codec, pppd wrapper, explicit legacy migration,',
+			'time gate, dial control, IPv4->IPv6 relay and structured diagnostics.'
 		],
 		conffiles: ['/etc/config/srun'],
 		postinst: POSTINST_CORE,
@@ -155,7 +155,7 @@ var PACKAGES = [
 	},
 	{
 		name: 'luci-app-srun',
-		version: '0.1.0-1',
+		version: '0.2.0-1',
 		section: 'luci',
 		depends: 'luci-base, srun-core',
 		desc: 'LuCI app for Srun (NCHU) campus network authentication',
@@ -182,6 +182,8 @@ function walk(dir, rel, out) {
 }
 
 function modeFor(dst) {
+	// 原始账号属于个人信息：/etc/config/srun 不允许 world-readable。
+	if (dst === '/etc/config/srun') return 384; /* 0600 */
 	if (/\.sh$/.test(dst)) return 493;
 	if (/^\/etc\/(uci-defaults|init\.d)\//.test(dst)) return 493;
 	return 420;
@@ -353,6 +355,14 @@ console.log('容器格式: ' + FORMAT + '   输出: ' + OUT);
 
 PACKAGES.forEach(function (pkg) {
 	var files = collect(pkg);
+	if (pkg.name === 'srun-core') {
+		var required = ['/usr/libexec/srun/codec.sh', '/usr/libexec/srun/migrate.sh', '/usr/share/srun/pppd-wrapper.sh', '/etc/uci-defaults/90_srun'];
+		required.forEach(function (dst) {
+			if (!files.some(function (f) { return f.dst === dst; })) throw new Error('srun-core 缺少必需文件: ' + dst);
+		});
+		var cfg = files.filter(function (f) { return f.dst === '/etc/config/srun'; })[0];
+		if (!cfg || cfg.mode !== 384) throw new Error('/etc/config/srun 必须是 0600');
+	}
 	var ipk = buildContainer(buildDataTar(files), buildControl(pkg, files));
 	var file = path.join(OUT, pkg.name + '_' + pkg.version + '_all.ipk');
 	fs.writeFileSync(file, ipk);

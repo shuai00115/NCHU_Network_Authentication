@@ -1,62 +1,55 @@
-# srun-core 回归测试（32 个场景 / 170 条断言）
+# srun-core 回归测试（account 模型重构版）
 
-不需要真机、不需要 LuCI、不需要 SDK：`mocks.sh` 用 shell 函数把
-`uci / ifstatus / ip / netstat / logread / nslookup / date / pgrep` 换成固定夹具，
-然后在同一个 shell 里 source `status.sh`。
+不需要真机、不需要 LuCI、不需要 SDK。`mocks.sh` 用 shell 函数替换 `uci / ifstatus / ip / netstat / logread / nslookup / date / pgrep` 等；动作脚本在独立进程里 source 运行。测试只使用合成账号 `20230001`、`20230002`、`abc123` 与 docs/09 的向量，不使用真实账号/token/完整 CHAP Name/密码/抓包。
 
-## 在路由器上跑（最贴近真实环境）
+## 运行
 
 ```sh
-scp -O -r package/srun-core/test root@192.168.1.1:/tmp/
-ssh root@192.168.1.1 'sh /tmp/test/run.sh'
+WORK=./.tmp-test sh package/srun-core/test/run.sh
+KEEP=1 WORK=./.tmp-test sh package/srun-core/test/run.sh   # 保留夹具便于排查
 ```
 
-## 在开发机上跑（需要 busybox）
+Windows 上 /tmp 不可写时必须给唯一且可写的 `WORK`。`run.sh` 会依次运行主套件以及：
+- `test-codec.sh`：共享编码器的字面向量与边界；
+- `test-wrapper.sh`：wrapper 到 pppd.real 的参数/字节契约；
+- `test-migrate.sh`：旧 token 检查、确认、回滚、错误输入和 legacy 保护。
 
-```sh
-WORK=./tmp-test sh package/srun-core/test/run.sh     # /tmp 不可写时
-KEEP=1 WORK=./tmp-test sh package/srun-core/test/run.sh   # 保留夹具便于排查
-```
+**本轮实测（2026-12-18，Windows BusyBox）**：主套件 39 场景 / 272 断言；codec 61、wrapper 39、migrate 94；共 **466 断言通过**（子测试各自报告通过数）。Ubuntu CI 的 `sh` 尚未在本轮复核。
 
-## 覆盖范围
+## 主套件场景（39）
 
-| 用例 | 断言要点 |
+| 组 | 场景 |
 |---|---|
-| connected | state/wan(ipv4,peer,dns,uptime)/ipv6 GUA/name_len=43/apply 无差异 |
-| unauth | WAN 未建立 + 自动拨号模式 |
-| time_wait | year=1970（无 RTC）时拦截拨号 |
-| notoken | token 缺失 → unconfigured |
-| broken | /usr/sbin/pppd 是原版 pppd → 提示一键自愈 |
-| disabled | enabled=0 → disabled |
-| dialing | 刚尝试过但会话未建立 |
-| relay | dnsmasq 覆盖 + socat 2/2 监听 + AAAA 目标 |
-| skew | 拨号日志 counter 与时间推算不一致 → skew_hint |
-| textmode | `--text` 人读输出 |
-| apply_sync | UCI→`/etc/srun.*` 下发正确、不重拨、幂等 |
-| apply_invalid | offset 非法时一个文件都不写 |
-| apply_heal | `--heal` 备份原版 pppd 并装回 wrapper |
-| dial_online | 已在线不重复拨号（不调用 ifup） |
-| dial_ok | 拨号成功（ifup 被调用，会话建立） |
-| dial_gate_time | require_time 拦截（year=1970） |
-| dial_gate_wrapper | wrapper 缺失时拒绝并提示一键自愈 |
-| dial_pending | 已触发但会话未建立 → `pending:true`（不能当失败） |
-| hangup_ok | 断开成功 |
-| hangup_idle | 本来就没会话 |
-| apply_commit | `apply.sh --commit` 先 commit 再下发 |
-| apply_commit_fail | commit 失败要报错且不写运行期文件 |
-| relay_apply | 两个域名 → .53/.54、4 个 socat、dnsmasq 覆盖 |
-| relay_skip | 解析不到 AAAA 的域名跳过并告警 |
-| relay_disabled | 未启用时清理并返回 ok |
-| relay_nosocat | socat 未装时明确报错 |
-| diag_ok | 健康状态 fail=0 |
-| diag_findings | 能定位 wrapper/token/WAN 三处故障 |
-| diag_text | --text 人读输出 + --bundle 缺文件时优雅报错 |
-| diag_relay_ok | 中继 2/2 端口在监听 → ok（覆盖 netstat/awk 判定） |
-| diag_relay_port80 | 80 被 uhttpd 占用 → warn 并指认占用者 |
-| diag_relay_dead | 一个端口都没监听 → fail |
+| 状态机 | connected、unauth、time_wait、noaccount、broken、disabled、dialing |
+| 中继/显示 | relay、textmode、skew |
+| 动态账号模型 | dusk43（18:05:44 的 10000/43 字节）、teacher_early（38）、other_early（30）、override_realm（44）、other_account（abc123）、invalid_account、legacy_pending |
+| apply/commit | apply_sync、apply_invalid、apply_heal、apply_commit、apply_commit_fail |
+| dial/hangup | dial_online、dial_ok、dial_gate_time、dial_gate_wrapper、dial_pending、hangup_ok、hangup_idle |
+| relay.sh | relay_apply、relay_skip、relay_disabled、relay_nosocat |
+| 诊断 | diag_ok、diag_findings、diag_text、diag_relay_port80、diag_relay_ok、diag_relay_dead |
 
-每个 status 用例都会检查：输出必须以 `{` 开头、以 `}` 结尾，且**整份输出不含 token 原文**。
+原有非认证行为（中继、rebind、拨号闸门、hangup、诊断）的覆盖保留；认证夹具全部重建，不再把 `0123456789abcdef` 当 token，也不再硬编码 411/43/16 位。
 
-> 动作脚本（apply/dial/hangup）的 JSON 是单行，断言用 `^{"ok":` 校验。
-> Windows/NTFS 上 busybox `chmod` 不生效（`stat` 恒返回 664），所以 apply 的幂等断言
-> 不检查「changed 为空」，而是检查 realm/offset/manual/enabled 没有被重复写。真机上不会这样。
+## 关键断言
+
+- `20230001@stu.nchu.edu.cn` + `01:02:03`：byte_sum=392、counter=`1013`、encoded=`3634363734343435`、总长 42；`test-codec.sh` 对完整 Name 做 hex 逐字节比较，包含真实 0d0a、无尾随换行。
+- 18:05:43 → `ffff`/42，18:05:44 → `10000`/43；00:00:00 → `188`/41；00:59:59 → `f97`/41；23:59:59 → `15307`/43 → 00:00:00 → `188`；超过 0xFFFFF 的 counter helper 输入不会被掩码；不同账号/不同 Account 长度的 encoded/counter/name_len 一起变化；teacher/other/override 不使用 43 常量。
+- 拒绝非法字符：空账号、空格、tab/控制、中文/非 ASCII、@、#、非法 realm、未知 identity、非法时分秒。
+- 时间：`SRUN_CODEC_TEST_NOW` 注入为 `2026-12-18 01:02:03`；检查 UTC+8 固定（宿主机 TZ=UTC 时仍是 CST-8）与不合理旧时间拒绝。wrapper 测试用会计数的假 date，证明一次拨号只采样一次。
+- 泄漏检查：状态/诊断 JSON 及 wrapper 日志不含完整账号、encoded、未脱敏 {S4} 名；relay 场景的旧式完整 Name 日志会被压成 {S4}<redacted>。
+- wrapper 实际调用：假 pppd.real 捕获最终 argv（user 在密码前，NAME 是精确合成向量）；非 PPPoE 与 disabled 原样透传；非法账号/过旧时间 fail-closed；旧 token/offset 文件在盘上也不影响新路径。
+- 迁移：有效旧 token/offset -> --check 只读（零文件变化、无备份）、--confirm 备份并切换、--rollback 逐项恢复旧 UCI/运行期文件/旧 wrapper/codec 清理；错 offset、大写/短/解码非法字符 token、非数字 offset 全部拒绝且不改状态；未确认时 dial 仍可走旧路径，90_srun 不自动迁移也不动旧文件。
+- 所有状态场景保持 JSON 边界、不含账号/encoded/{S4} 未脱敏名。
+
+## 目录
+
+- `run.sh`：主套件 + 子套件入口
+- `test-codec.sh`：codec 字面向量/边界测试
+- `test-wrapper.sh`：wrapper 集成测试（假 pppd.real/date/uci）
+- `test-migrate.sh`：迁移、确认、回滚、legacy 兼容
+- `mocks.sh`：可写 UCI/日期/网络 mock（仅测试）
+- `run-action.sh`：在独立进程 source 动作脚本
+
+## 平台说明
+
+Windows BusyBox 的 argv 跨进程边界会丢失 CR；`test-wrapper.sh` 仅在该平台对捕获的 argv 做 CR 归一（codec 全字节断言不受影响），Linux/Ubuntu 上应保持严格逐字节；若 CI 发现不一致，以 docs/09 §2.5 的向量为准。Windows/NTFS 上 chmod 不生效，所以测试不依赖权限位断言；真机必须执行 apply/deploy 的 0600 逻辑。

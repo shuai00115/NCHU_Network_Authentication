@@ -5,7 +5,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=srun-core
-PKG_VERSION:=0.1.0
+PKG_VERSION:=0.2.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0
 PKG_MAINTAINER:=NCHU Network Authentication contributors
@@ -21,9 +21,9 @@ define Package/srun-core
 endef
 
 define Package/srun-core/description
- Srun/NCHU 校园网 PPPoE 认证的后端：pppd wrapper、开机自愈、对时闸门、
- 拨号控制、状态采集（JSON）与诊断。与 luci-app-srun 前端配套。
- 不替换认证逻辑，只把已经在生产验证过的 shell 方案包化。
+ Srun/NCHU 校园网 PPPoE 认证的后端：共享账号 codec、pppd wrapper、
+ 可确认迁移/回滚、开机自愈、对时闸门、拨号控制、状态采集与诊断。
+ 与 luci-app-srun 前端配套；不替换 PPPoE/CHAP 状态机。
 endef
 
 define Package/srun-core/conffiles
@@ -35,9 +35,7 @@ define Package/srun-core/install
 	$(CP) ./files/* $(1)/
 endef
 
-# 打 ipk 前需要把这些现有资产复制进 files/（避免仓库里存两份而漂移）：
-#   cp ../../../router/route-a/pppd-wrapper.sh   files/usr/share/srun/pppd-wrapper.sh
-#   cp ../../../router/diagnostics/collect-diag.sh files/usr/share/srun/collect-diag.sh
-#   cp ../../../router/route-a/srun.init          files/etc/init.d/srun
+# 当前离线发行以 package/build-ipk.js 为准（它会从 router/ 引入 wrapper 与 collect-diag）。
+# files/ 已含 codec.sh、migrate.sh 和当前 init.d/srun。
 
 $(eval $(call BuildPackage,srun-core))

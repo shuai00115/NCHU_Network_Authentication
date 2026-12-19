@@ -6,8 +6,9 @@
  *   save()  ->  uci apply()  ->  /usr/libexec/srun/apply.sh
  *           ->  弹窗说明「需要重拨才生效」并给一个「立即重拨」按钮
  *
- * token 只写不回显：输入框永远是空的，留空 = 不修改；
- * 值直接写 /etc/srun.token（0600），不落到 uci，也不出现在任何输出里。
+ * 原始账号与身份在 UCI（/etc/config/srun，0600）中维护；apply.sh 把它派生为
+ * /etc/srun.account、/etc/srun.realm、/etc/srun.identity。编码公式只在 codec.sh。
+ * 旧 token/offset 现场只通过 migrate.sh --check/--confirm 显式迁移，绝不在这里自动改写。
  */
 'require view';
 'require form';
@@ -18,8 +19,7 @@
 var APPLY_SH = '/usr/libexec/srun/apply.sh';
 var DIAL_SH = '/usr/libexec/srun/dial.sh';
 var HANGUP_SH = '/usr/libexec/srun/hangup.sh';
-var TOKEN_PATH = '/etc/srun.token';
-var TOKEN_MODE = 384; /* 0600 */
+var MIGRATE_SH = '/usr/libexec/srun/migrate.sh';
 
 function el(tag, attrs, children) {
 	var node = document.createElement(tag);
@@ -92,6 +92,74 @@ function parseResult(res) {
 	if (r.ok == null)
 		r.ok = (res.code === 0);
 	return r;
+}
+
+/* 原始账号本地部分：由后端 codec 做权威校验；这里只挡明显的输入错误。 */
+function validAccountLocal(section_id, value) {
+	if (!value)
+		return true;
+	if (!/^[\x21-\x7e]+$/.test(value))
+		return _('账号本地部分只能包含可打印 ASCII，不能有空白或控制字符');
+	if (/[@#]/.test(value))
+		return _('只填本地部分，不要包含 @/# 分隔符或 realm');
+	return true;
+}
+
+function validRealmOverride(section_id, value) {
+	var parts, i;
+	if (!value)
+		return true;
+	if (!/^[A-Za-z0-9.-]+$/.test(value))
+		return _('realm 只能包含字母、数字、点、连字符');
+	parts = value.split('.');
+	for (i = 0; i < parts.length; i++) {
+		if (!parts[i] || parts[i].charAt(0) === '-' || parts[i].charAt(parts[i].length - 1) === '-')
+			return _('realm 的标签不能为空，也不能以连字符开头/结尾');
+	}
+	return true;
+}
+
+/* --check / --confirm 是只读/显式两步；load 只做 --check。 */
+function parseMaybeJson(res) {
+	var j;
+	try { j = JSON.parse(res.stdout || '{}'); }
+	catch (e) { return null; }
+	return j;
+}
+
+function checkLegacyMigration() {
+	return fs.exec(MIGRATE_SH, ['--check']).then(parseMaybeJson).catch(function() { return null; });
+}
+
+function offerLegacyMigration(mig) {
+	var parts, btnLater, btnConfirm;
+	if (!mig || !mig.ready)
+		return;
+	parts = [
+		el('p', {}, _('检测到可确认的旧 token/offset 配置。确认后才会切换为原始账号模型；切换前不会改动旧文件，切换前也不会自动重拨。')),
+		el('p', {}, _('候选：账号长度 ') + mig.account_len + _(' 字节；identity=') + mig.identity + _('；realm=') + mig.realm),
+		el('p', {}, _('旧 byte_sum=') + mig.byte_sum + _('，old_offset=') + mig.old_offset + _('（已校验一致，不显示账号/token/encoded）')),
+		el('p', { style: 'color:#666' }, _('确认前可先备份；迁移后 migrate.sh --rollback 可恢复旧配置。'))
+	];
+	btnConfirm = el('button', { class: 'btn cbi-button cbi-button-apply' }, _('确认迁移并切换'));
+	btnLater = el('button', { class: 'btn' }, _('稍后，保持旧配置'));
+	btnLater.addEventListener('click', function() { ui.hideModal(); });
+	btnConfirm.addEventListener('click', function() {
+		btnConfirm.disabled = true;
+		fs.exec(MIGRATE_SH, ['--confirm']).then(function(res) {
+			var r = parseMaybeJson(res);
+			if (!r || !r.ok)
+				throw new Error((r && r.message) || (res.stderr || '').trim() || _('迁移失败'));
+			ui.hideModal();
+			notify('info', [ r.message || _('迁移完成') ]);
+			window.setTimeout(function() { window.location.reload(); }, 300);
+		}).catch(function(err) {
+			btnConfirm.disabled = false;
+			notify('danger', [ _('迁移失败：'), (err && err.message) ? err.message : String(err) ]);
+		});
+	});
+	parts.push(el('div', { class: 'right', style: 'margin-top:1em' }, [ btnConfirm, ' ', btnLater ]));
+	ui.showModal(_('发现可确认迁移的旧配置'), parts);
 }
 
 /* 接口/设备名：允许字母、数字、下划线、连字符、点。
@@ -200,13 +268,13 @@ function saveAndApply(map) {
 
 return view.extend({
 	load: function() {
-		return uci.load('srun');
+		return Promise.all([ uci.load('srun'), uci.load('network') ]).then(checkLegacyMigration);
 	},
 
-	render: function() {
+	render: function(migration) {
 		var self = this;
 		var m = new form.Map('srun', _('Srun 校园网认证'),
-			_('这里改的是 /etc/config/srun；保存时会调用 apply.sh 同步到 /etc/srun.token|realm|offset|enabled|manual。' +
+			_('这里改的是 /etc/config/srun（含原始账号，权限 0600）与 network.wan.password；保存时会调用 apply.sh 同步运行期文件并提交 network。' +
 			  '保存不会自动重拨，需要重拨后新参数才会对当前会话生效。'));
 
 		/* ------------------------------------------------ 基本 */
@@ -221,43 +289,49 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
-		o = s.option(form.Value, 'token', _('token（只写不回显）'),
-			_('16 位小写十六进制，写入后自动 chmod 600。留空表示不修改；也可以从文件里复制粘贴。'));
-		o.password = true;
-		o.rmempty = true;
+		o = s.option(form.Value, 'account', _('原始账号（本地部分，不含 @realm）'),
+			_('只填 @ 前原始账号；不是 token，也不填 realm。后端 codec 会从它动态派生 encoded/counter；UI 不回显状态里的账号。'));
 		o.default = '';
-		o.placeholder = _('不修改请留空');
-		o.cfgvalue = function() { return ''; };
-		o.validate = function(section_id, value) {
-			var v = (value || '').replace(/\s+/g, '');
-			if (!v)
-				return true;
-			if (!/^[0-9a-f]{16}$/.test(v))
-				return _('必须是 16 位小写十六进制（0-9a-f）');
-			return true;
-		};
-		o.write = function(section_id, value) {
-			var v = (value || '').replace(/\s+/g, '');
-			if (!v)
-				return Promise.resolve();
-			return fs.write(TOKEN_PATH, v + '\n', TOKEN_MODE).catch(function(err) {
-				throw new Error(_('写入 ') + TOKEN_PATH + _(' 失败：') +
-					((err && err.message) ? err.message : String(err)) +
-					_('（检查 rpcd ACL 是否允许写这个文件）'));
-			});
-		};
+		o.rmempty = true;
+		o.placeholder = _('例如你自己的学号/账号本地部分');
+		o.validate = validAccountLocal;
+
+		var hasWanPassword = !!uci.get('network', 'wan', 'password');
+	o = s.option(form.Value, 'wan_password', _('宽带密码（network.wan.password）'),
+		hasWanPassword ? _('密码已设置（不回显）。留空=不修改；填写后保存会更新原有 network.wan.password。') : _('尚未设置。填写后会保存到 network.wan.password；network.wan.username 必须保持为空。'));
+	o.password = true;
+	o.default = '';
+	o.rmempty = true;
+	o.placeholder = _('留空表示不修改已保存的密码');
+	o.cfgvalue = function() { return ''; };
+	o.write = function(section_id, value) {
+		var v = (value == null) ? '' : String(value);
+		if (!v)
+			return Promise.resolve();
+		try {
+			return Promise.resolve(uci.set('network', 'wan', 'password', v));
+		}
+		catch (e) {
+			return Promise.reject(e);
+		}
+	};
+	o.remove = function() { return Promise.resolve(); };
+
+	o = s.option(form.ListValue, 'identity', _('身份'));
+		o.value('student', _('学生'));
+		o.value('teacher', _('教师'));
+		o.value('other', _('其他'));
+		o.default = 'student';
+		o.rmempty = false;
+		o.description = _('学生/教师/其他对应不同 realm；映射只由 /usr/libexec/srun/codec.sh 维护。');
+
+		o = s.option(form.Value, 'realm_override', _('realm 覆盖（高级，可留空）'),
+			_('留空 = 按 identity 映射；非空时优先用这个 realm。仅用于需要自定义认证域的高级场景。'));
+		o.default = '';
+		o.rmempty = true;
+		o.placeholder = _('留空按身份派生');
+		o.validate = validRealmOverride;
 		o.remove = function() { return Promise.resolve(); };
-
-		o = s.option(form.Value, 'realm', _('认证域 realm'), _('CHAP Name 的 @realm 部分。它的长度决定 Name 的总字节数（默认 15 字节 → Name 43 字节）'));
-		o.default = 'stu.nchu.edu.cn';
-		o.rmempty = false;
-		o.datatype = 'hostname';
-
-		o = s.option(form.Value, 'counter_offset', _('counter 偏移'), _('十进制整数 0~961176，不要写前导零（ash 会按八进制解析）'));
-		o.default = '411';
-		o.rmempty = false;
-		o.datatype = 'range(0,961176)';
-
 		o = s.option(form.Flag, 'autodial', _('对时完成后自动拨号'),
 			_('关闭 = 手动模式（等价于存在 /etc/srun.manual），由状态页的按钮触发拨号'));
 		o.default = '0';
@@ -268,10 +342,6 @@ return view.extend({
 
 		o = s.option(form.Flag, 'require_time', _('时间未就绪时禁止拨号'),
 			_('无 RTC 的板子冷启动时间不对，拨号必然 E2531；建议保持开启'));
-		o.default = '1';
-
-		o = s.option(form.Flag, 'verify_name_length', _('强制 Name 长度 43 字节'),
-			_('apply.sh 会按 realm 长度反推 Name 长度并校验'));
 		o.default = '1';
 
 		o = s.option(form.Value, 'wan_iface', _('WAN 接口名'), _('PPPoE 所在的 network 接口，默认 wan'));
@@ -329,6 +399,9 @@ return view.extend({
 		 * 包一层会在浏览器里抛
 		 *   TypeError: Failed to execute 'appendChild' on 'Node'...
 		 * 需要页面内的额外提示时，用 ui.showModal / addNotification，而不是改这里。 */
+		if (migration && migration.ready)
+			window.setTimeout(function() { offerLegacyMigration(migration); }, 0);
+
 		return m.render();
 	},
 

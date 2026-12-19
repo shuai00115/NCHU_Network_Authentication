@@ -1,79 +1,16 @@
-# 阶段 2 提示词：C pppd 插件 srun-name.so
+# 阶段 2 提示词（已撤回，不可执行）
 
-> 用法：新开一个对话，把下面「===== 提示词开始 =====」到「===== 提示词结束 =====」之间的内容
-> 整段粘贴过去（第一行可以作为对话的开场白）。
+> **2026-12-18：原《阶段 2 提示词：C pppd 插件 srun-name.so》已整篇撤回。**
+>
+> 原提示词要求实现者以旧 wrapper 为“认证算法逐字基准”，并硬性验收“CHAP Name 恰好 43 字节”、读取 `/etc/srun.token` / `counter_offset`。这些都已由 [Windows 客户端逆向分析与重构建议](09-windows-client-analysis-and-refactor.md) 与本次 account 模型重构否定；保留原文会诱导下一位实现者重新引入错误算法，因此不再提供可直接粘贴的旧提示词。
 
----
+## 当前状态
 
-===== 提示词开始 =====
+- 本轮只完成了 P0/P1 的账号模型/共享 codec/迁移/离线验证；**没有做 C pppd 插件**，也不建议在真机新模型验收前开始。
+- 现行实现是 `srun-core` 的 shared `codec.sh` + pppd wrapper。C 插件若未来要做，必须先按 [C 插件方案（已更正）](C-PPPD-PLUGIN-PLAN.md) 重新评估；不得复用旧 token/offset/补零/43 字节假设。
+- 未来需要提示词时，必须重新阅读 docs/09、package/README.md 与现有 codec，并使用合成向量验证；不要恢复本页的旧提示词。
 
-仓库在当前项目根目录，请先读这三份文档再动手：
+## 下一步更安全的方向
 
-- docs/C-PPPD-PLUGIN-PLAN.md（§8 是本次任务的技术要点，§9 是迁移与回滚，§11 是验收清单）
-- docs/07-stage1-luci-app-delivery.md（阶段 1 已完成什么、踩过哪些坑、现在的认证链路）
-- docs/06-pitfalls.md（历史踩坑）
-
-**当前状态**：阶段 1 已完成并在真机验证可用。认证目前靠「pppd wrapper」——
-`/usr/sbin/pppd` 是本项目的 shell wrapper，它读 `/etc/srun.*` 拼出 43 字节 CHAP Name，
-再 `exec /usr/sbin/pppd.real`；`/etc/init.d/srun` 负责开机自愈与对时闸门。
-LuCI 有三页（状态/配置/诊断），后端在 `/usr/libexec/srun/`，回归测试 32 场景 / 170 断言全过。
-
-**本次任务**：实现阶段 2 —— C 语言 pppd 插件 `srun-name.so`，让 pppd 在原版二进制里
-设置 CHAP Name，从而**不再需要替换 `/usr/sbin/pppd`**。
-
-### 环境（实测，别猜）
-
-- OpenWrt 21.02.7，target `ipq50xx/arm`，`arm_cortex-a7_neon-vfpv4`，musl，kernel 5.4.164
-- ppp `2.4.8.git-2020-10-03-3`（含 ppp-mod-pppoe），插件目录 `/usr/lib/pppd/2.4.8/`
-- 路由器无 RTC；无 `ip6table_nat.ko`；**我没有 OpenWrt SDK**
-- 开发机 Windows 11（OpenSSH 9.5，`scp` 需要 `-O` 才能连 dropbear；有 busybox、node）
-
-### 硬约束（违反就会白忙）
-
-1. pppd 2.4.8 的 CHAP Name 取全局数组 `user[MAXNAMELEN]`，**不是** `our_name`。
-2. 插件必须声明 `char pppd_version[] = VERSION;`，否则 pppd 拒绝加载。
-3. ppp.sh 可能在命令行传 `user <占位符>` 覆盖插件在 `plugin_init()` 里设的值 →
-   用 `add_notifier(&phasechange, …)` 在 `PHASE_ESTABLISH` 时再写 `user`。
-4. **不许破坏现有路径**：阶段 1 的 wrapper 与自愈必须保持可用，回滚 ≤ 2 条命令。
-5. **token 不进日志**：只记 counter 与 Name 长度。
-6. 认证算法以 `router/route-a/pppd-wrapper.sh` 为准**逐字对照**（`{S4}%05x\r\n<token>@<realm>`，43 字节）
-<token>@<realm>`，43 字节）。
-
-### 请先回答这四个问题，再写代码
-
-1. **没有 SDK 怎么交叉编译？** 给我具体可执行的方案（含下载/校验步骤），例如：
-   下载对应 SDK（musl + 能匹配的 gcc）／用 Docker 跑官方 openwrt SDK／其他。
-   注意这是 QSDK 变种固件，`pppd_version` 与结构体布局都必须和固件里那份 ppp 一致。
-2. **头文件从哪来、怎么核对一致？**（ppp-2.4.8 源码的 `include/pppd/*.h`）
-3. 如果三选一都走不通，你**是否建议不做阶段 2**？请直接给结论和理由，不要硬上。
-4. 你需要我提供什么（SDK 能否下载、是否有可折腾的测试机、能否短暂断网）？
-
-### 交付物
-
-- `package/srun-pppd-plugin/Makefile`（装到 `/usr/lib/pppd/2.4.8/srun-name.so`）
-- `package/srun-pppd-plugin/src/srun-name.c`（中文注释，风格与现有脚本一致）
-- 启用/回滚：扩展 `/usr/libexec/srun/apply.sh`，新增 `--plugin` / `--wrapper` 两种模式
-- 诊断增强：`diag.sh` 增加「插件是否存在 / 能否被 pppd 加载 / 当前生效的是 wrapper 还是插件」
-- 结果文档 `docs/08-stage2-result.md`
-
-### 验收标准（每条都要给出证据，不接受"应该可以"）
-
-1. `file` / `readelf -h` 证明产物架构与固件一致
-2. pppd 加载插件（logread 里出现插件自己打的 info 日志）
-3. 用 pppd debug 或抓包证明 **CHAP Name 恰好 43 字节、counter 随时间正确递增**
-4. 重启 / 断网重连后仍能认证
-5. **回滚到 wrapper 两条命令内完成，5 分钟内恢复认证**
-6. 阶段 1 的 170 条断言仍然全过（`sh package/srun-core/test/run.sh`）
-
-### 不要做的事
-
-- 不要为了"看起来能用"去改网络/防火墙/dnsmasq 配置
-- 不要在 ABI 未验证前把它设成默认路径
-- 不要改认证算法，也不要顺手重构阶段 1 的脚本
-
-### 工作方式
-
-先给方案 + 风险评估（含"建议不做"这种结论），我确认后再写代码；每步都要可验证；
-遇到需要我提供的信息直接问。
-
-===== 提示词结束 =====
+1. 由用户在本人账号上安排一次安全时段，对 account 模型做一次真机拨号验收（记录 counter、实际 Name 长度、identity/realm，不公开完整 Name）、旧配置迁移演练与回滚演练。
+2. 只有在需要降低固件升级维护成本、且用户另行确认后，才评估 C 插件、SDK/ABI 与独立回滚；不要把它混入本轮重构。

@@ -7,7 +7,7 @@
 #   diag.sh --bundle     # 额外生成脱敏诊断包，JSON 里多一个 bundle 路径
 #
 # 每个检查项给 ok / warn / fail + 具体值 + 修复建议（对应 docs/06 的坑）。
-# 永不输出 token / 完整 CHAP Name。
+# 永不输出完整账号 / encoded / 完整 CHAP Name。
 # =============================================================================
 
 SRUN_LIB=${SRUN_LIB:-/usr/libexec/srun/lib.sh}
@@ -32,7 +32,7 @@ for _a in "$@"; do
 done
 
 srun_cfg_load
-srun_token_check
+srun_time_sample
 
 CHECKS=""
 CHECKS_TXT=""
@@ -73,7 +73,10 @@ RESOLVER=$(srun_compat_get relay_resolver 10.1.1.1)
 
 # ---------------------------------------------------------------- 1. wrapper
 srun_wrapper_state
-if [ "$SRUN_WRAPPER_INSTALLED" = 1 ]; then
+if [ "$SRUN_WRAPPER_INSTALLED" = 1 ] && [ "$SRUN_CFG_MODE" = account ] && [ "$SRUN_WRAPPER_HOW" = legacy-marker ]; then
+	chk wrapper "pppd wrapper" fail "$SRUN_PPPD 仍是旧 token 模型的 wrapper，不会使用共享 codec" \
+		"执行 /usr/libexec/srun/apply.sh --heal 或保存一次配置，切换到新版 wrapper"
+elif [ "$SRUN_WRAPPER_INSTALLED" = 1 ]; then
 	chk wrapper "pppd wrapper" ok "$SRUN_PPPD 在位（$SRUN_WRAPPER_HOW）" ""
 else
 	chk wrapper "pppd wrapper" fail "$SRUN_PPPD 不是本项目的 wrapper（$SRUN_WRAPPER_HOW）" \
@@ -101,32 +104,41 @@ else
 	fi
 fi
 
-# ---------------------------------------------------------------- 2. token
-if [ "$SRUN_TOKEN_OK" = 1 ]; then
-	_d="16 字节，权限 ${SRUN_TOKEN_MODE:-?}"
-	if [ -n "$SRUN_TOKEN_MODE" ] && [ "$SRUN_TOKEN_MODE" != 600 ]; then
-		chk token "token 文件" warn "$_d（应为 600）" "chmod 600 $SRUN_CFG_TOKEN_FILE，或在配置页重新保存一次"
+# ---------------------------------------------------------------- 2. 账号配置
+if [ "$SRUN_CFG_MODE" = legacy ]; then
+	chk account "账号配置" warn "旧 token/offset 现场待确认迁移；当前仍由旧 wrapper 工作" \
+		"到「配置」页查看迁移候选并确认迁移；确认前保持原状"
+elif srun_auth_describe; then
+	_d="原始账号已配置（${#SRUN_CFG_ACCOUNT} 字节，内容不显示），identity=$SRUN_CFG_IDENTITY，realm=$SRUN_CFG_REALM"
+	_m=$(srun_file_mode "$SRUN_ACCOUNT_FILE")
+	if [ -n "$_m" ] && [ "$_m" != 600 ]; then
+		chk account "账号配置" warn "$_d（运行期文件权限 $_m，应为 600）" "chmod 600 $SRUN_ACCOUNT_FILE"
 	else
-		chk token "token 文件" ok "$_d" ""
+		chk account "账号配置" ok "$_d" ""
 	fi
 else
-	chk token "token 文件" fail "$SRUN_TOKEN_REASON" "在「配置」页填写 16 位小写十六进制 token"
+	chk account "账号配置" fail "$SRUN_AUTH_REASON" "在「配置」页填写原始账号（本地部分）并选择身份"
 fi
 
 # ---------------------------------------------------------------- 3. Name 长度
-_len=$(srun_name_len)
-if [ "$_len" = "$SRUN_NAME_EXPECTED_LEN" ]; then
-	chk name_len "CHAP Name 长度" ok "$_len 字节（realm=$SRUN_CFG_REALM）" ""
+if [ "$SRUN_CFG_MODE" = legacy ]; then
+	chk name_len "CHAP Name 长度" warn "旧模型待确认迁移，不计算新模型的动态长度" "确认迁移后按 account + identity + 当前时间动态计算"
+elif srun_auth_describe; then
+	_len=$SRUN_AUTH_NAME_LEN; _exp=$SRUN_AUTH_EXPECTED_LEN
+	if [ "$_len" = "$_exp" ]; then
+		chk name_len "CHAP Name 长度" ok "$_len 字节（动态期望 $_exp，counter 长度 $SRUN_AUTH_COUNTER_LEN，realm=$SRUN_CFG_REALM）" ""
+	else
+		chk name_len "CHAP Name 长度" fail "$_len 字节与动态期望 $_exp 不符" "账号/身份输入异常；查看账号配置项"
+	fi
 else
-	chk name_len "CHAP Name 长度" fail "$_len 字节，期望 $SRUN_NAME_EXPECTED_LEN（realm=$SRUN_CFG_REALM）" \
-		"realm 写错了：默认 stu.nchu.edu.cn 时才是 43 字节"
+	chk name_len "CHAP Name 长度" fail "无法计算：$SRUN_AUTH_REASON" "先修复账号/身份配置"
 fi
 
 # ---------------------------------------------------------------- 4. 时间
-if srun_time_ok; then
-	chk time "系统时间" ok "$(srun_now_ts)" ""
+if srun_time_ok_current; then
+	chk time "系统时间" ok "$(srun_now_ts)（UTC+8，完整日期范围检查）" ""
 else
-	chk time "系统时间" fail "年份是 $(srun_year)（还没同步）" \
+	chk time "系统时间" fail "完整日期/epoch 未通过可信范围（year=$(srun_year)），可能还没同步" \
 		"路由器无 RTC：等 NTP 完成后重试；冷启动会先停在「等待对时」"
 fi
 
@@ -300,16 +312,10 @@ if [ "$BUNDLE" = 1 ]; then
 		BUNDLE_PATH="$SRUN_TMP/srun-diag-$(date +%Y%m%d-%H%M%S).txt"
 		( SITE1="$FIRST_DOMAIN" SITE2="" OUT="$BUNDLE_PATH" sh "$_cd" ) >/dev/null 2>&1
 
-		# 二次脱敏：token 与任何 {S4} 形式的 CHAP Name
+		# 二次脱敏：不再依赖旧 token 变量；统一调用可识别 {S4} 跨行 Name 的 srun_redact。
 		if [ -f "$BUNDLE_PATH" ]; then
-			if [ -n "${SRUN_TOKEN_VALUE:-}" ]; then
-				sed -e "s/${SRUN_TOKEN_VALUE}/<token>/g" -e 's/{S4}[^[:space:]]*/{S4}<redacted>/g' \
-					"$BUNDLE_PATH" > "$BUNDLE_PATH.tmp" 2>/dev/null &&
-					mv -f "$BUNDLE_PATH.tmp" "$BUNDLE_PATH"
-			else
-				sed -e 's/{S4}[^[:space:]]*/{S4}<redacted>/g' "$BUNDLE_PATH" > "$BUNDLE_PATH.tmp" 2>/dev/null &&
-					mv -f "$BUNDLE_PATH.tmp" "$BUNDLE_PATH"
-			fi
+			srun_redact "$(cat "$BUNDLE_PATH" 2>/dev/null)" > "$BUNDLE_PATH.tmp" 2>/dev/null &&
+				mv -f "$BUNDLE_PATH.tmp" "$BUNDLE_PATH"
 			_sz=$(wc -c < "$BUNDLE_PATH" 2>/dev/null | tr -d ' ')
 			chk bundle "诊断包" ok "$BUNDLE_PATH（${_sz:-?} 字节，已脱敏）" "scp 下来：scp root@<router>:$BUNDLE_PATH ."
 			BUNDLE_JSON="\"bundle\":$(srun_json_str "$BUNDLE_PATH"),\"bundle_size\":$(srun_json_num "$_sz"),"

@@ -3,26 +3,54 @@
 		"description": "Grant access to Srun campus authentication status, configuration and backend scripts",
 		"read": {
 			"ubus": {
-				"file": [ "exec", "read", "stat", "list" ],
-				"network.interface.wan": [ "status" ]
+				"file": [
+					"exec",
+					"read",
+					"stat",
+					"list"
+				],
+				"network.interface.wan": [
+					"status"
+				]
 			},
-			"uci": [ "srun" ],
+			"uci": [
+				"srun",
+				"network"
+			],
 			"file": {
-				"/usr/libexec/srun/*": [ "exec" ],
-				"/etc/config/srun": [ "read" ],
-				"/tmp/srun-pppd.log": [ "read" ]
+				"/usr/libexec/srun/*": [
+					"exec"
+				],
+				"/etc/config/srun": [
+					"read"
+				],
+				"/tmp/srun-pppd.log": [
+					"read"
+				]
 			}
 		},
 		"write": {
 			"ubus": {
-				"file": [ "exec", "write" ],
-				"network.interface.wan": [ "up", "down" ]
+				"file": [
+					"exec",
+					"write"
+				],
+				"network.interface.wan": [
+					"up",
+					"down"
+				]
 			},
-			"uci": [ "srun" ],
+			"uci": [
+				"srun",
+				"network"
+			],
 			"file": {
-				"/usr/libexec/srun/*": [ "exec" ],
-				"/etc/config/srun": [ "write" ],
-				"/etc/srun.token": [ "write" ]
+				"/usr/libexec/srun/*": [
+					"exec"
+				],
+				"/etc/config/srun": [
+					"write"
+				]
 			}
 		}
 	}

@@ -2,29 +2,20 @@
 # =============================================================================
 # /etc/uci-defaults/90_srun -- 首次安装 / 升级时的一次性初始化（幂等）
 #
-# 目标（docs/C-PPPD-PLUGIN-PLAN.md §5 迁移策略）：
-#   1) 补齐 /etc/config/srun 的缺失项，但绝不覆盖已经存在的用户值；
-#   2) 从现有生产部署零配置迁移：
-#        /etc/srun.realm /etc/srun.offset /etc/srun.enabled /etc/srun.manual
-#        /etc/srun.token /etc/v6relay.domains /network.v6relay.ipaddr
-#   3) 只写 srun 自己的配置段；network / dhcp 只读、只提示，绝不修改。
-#
-# 本脚本故意不 source /usr/libexec/srun/lib.sh：它是引导脚本，
-# 必须能在「只有 busybox + uci」的最小环境下运行。
-# 迁移只做一次，成功后写 /etc/srun/.uci-imported 作为标记。
-# 退出 0 = 完成（OpenWrt 会删掉本脚本）；非 0 = 保留待下次重试。
+# 1) 只补齐 /etc/config/srun 的新模型缺失项，不覆盖已有用户值；
+# 2) 不自动把旧 token/offset 变成 account。检测到旧现场时保留原配置和旧 wrapper，
+#    等用户在了解候选结果后显式执行 migrate.sh --confirm（或 LuCI 确认迁移）；
+# 3) 只写 srun 自己的配置段；network / dhcp 只读、只提示，绝不修改。
 #
 # SRUN_ETC / SRUN_TMP 允许用环境变量覆盖，仅供离线测试与打包适配。
 # =============================================================================
 
 SRUN_ETC=${SRUN_ETC:-/etc}
 SRUN_TMP=${SRUN_TMP:-/tmp}
-
-DEF_REALM='stu.nchu.edu.cn'
-DEF_OFFSET='411'
-DEF_RELAY_IP='192.168.1.53'
 TOKEN_FILE=$SRUN_ETC/srun.token
+LEGACY_OFFSET=$SRUN_ETC/srun.offset
 MARKER=$SRUN_ETC/srun/.uci-imported
+ACCOUNT_MARKER=$SRUN_ETC/srun/.account-mode
 
 log() {
 	logger -t srun -p user.notice -- "$*" 2>/dev/null
@@ -36,129 +27,55 @@ command -v uci >/dev/null 2>&1 || {
 	exit 1
 }
 
-read_trim() {
-	tr -d '\r\n' < "$1" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
-}
+# 先判断是不是未确认迁移的旧现场。account 为空且没有新模型标记，
+# 且仍有旧 token/offset（文件或 UCI 旧字段）时只补新默认值，不碰旧字段。
+_account=$(uci -q get srun.main.account 2>/dev/null)
+LEGACY=0
+if [ -z "$_account" ] && [ ! -e "$ACCOUNT_MARKER" ] && {
+	[ -e "$TOKEN_FILE" ] || [ -e "$LEGACY_OFFSET" ] || \
+	[ -n "$(uci -q get srun.main.counter_offset 2>/dev/null)" ] || \
+	[ -n "$(uci -q get srun.main.token_file 2>/dev/null)" ]
+}; then
+	LEGACY=1
+fi
 
 # ------------------------------------------------------------- 1. 段与默认值
 uci -q get srun.main >/dev/null 2>&1 || uci set srun.main=srun
 uci -q get srun.compat >/dev/null 2>&1 || uci set srun.compat=compat
 
 setdef() {
-	[ -n "$(uci -q get "srun.$1.$2" 2>/dev/null)" ] && return 0
+	# 用 uci 的退出码判断字段是否存在；空值也是合法值（account/realm_override 默认空）。
+	uci -q get "srun.$1.$2" >/dev/null 2>&1 && return 0
 	uci set "srun.$1.$2=$3"
 }
 
 setdef main enabled 1
-setdef main token_file "$TOKEN_FILE"
-setdef main realm "$DEF_REALM"
-setdef main counter_offset "$DEF_OFFSET"
+setdef main account ''
+setdef main identity student
+setdef main realm_override ''
 setdef main autodial 0
 setdef main wait_seconds 900
 setdef main require_time 1
-setdef main verify_name_length 1
 setdef main log_file "$SRUN_TMP/srun-pppd.log"
 setdef main wan_iface wan
 setdef compat rebind_whitelist 1
 setdef compat relay_enabled 1
-setdef compat relay_base_ip "$DEF_RELAY_IP"
+setdef compat relay_base_ip 192.168.1.53
 setdef compat relay_iface br-lan
-setdef compat relay_ports "80 443"
+setdef compat relay_ports '80 443'
 setdef compat relay_resolver 10.1.1.1
 
-# ------------------------------------------------------------- 2. 旧部署迁移
-legacy_present() {
-	[ -e "$SRUN_ETC/srun.enabled" ] || [ -e "$SRUN_ETC/srun.manual" ] ||
-		[ -e "$SRUN_ETC/srun.realm" ] || [ -e "$SRUN_ETC/srun.offset" ] ||
-		[ -e "$TOKEN_FILE" ] || [ -e "$SRUN_ETC/v6relay.domains" ]
-}
-
-if [ -e "$MARKER" ]; then
-	log "已迁移过（$MARKER 存在），只补齐默认值"
-elif legacy_present; then
-	log "检测到现有部署，开始迁移（不丢配置）"
-
-	if [ -s "$SRUN_ETC/srun.realm" ]; then
-		_v=$(read_trim "$SRUN_ETC/srun.realm")
-		if [ -n "$_v" ] && [ "$(uci -q get srun.main.realm)" = "$DEF_REALM" ]; then
-			uci set "srun.main.realm=$_v"
-			log "realm <- /etc/srun.realm"
-		fi
-	fi
-
-	if [ -s "$SRUN_ETC/srun.offset" ]; then
-		_v=$(read_trim "$SRUN_ETC/srun.offset")
-		case "$_v" in
-			''|*[!0-9]*) log "忽略 /etc/srun.offset（不是整数）" ;;
-			*)
-				if [ "$(uci -q get srun.main.counter_offset)" = "$DEF_OFFSET" ]; then
-					uci set "srun.main.counter_offset=$_v"
-					log "counter_offset <- /etc/srun.offset ($_v)"
-				fi
-				;;
-		esac
-	fi
-
-	if [ -e "$SRUN_ETC/srun.enabled" ]; then
-		uci set srun.main.enabled=1
-	else
-		uci set srun.main.enabled=0
-	fi
-
-	# /etc/srun.manual 存在 = 当前是手动模式
-	if [ -e "$SRUN_ETC/srun.manual" ]; then
-		uci set srun.main.autodial=0
-		log "autodial=0（沿用 /etc/srun.manual 手动模式）"
-	else
-		uci set srun.main.autodial=1
-		log "autodial=1（现有部署由 init 脚本自动拨号）"
-	fi
-
-	# 中继域名：合并而不是覆盖 —— 出厂的 /etc/config/srun 已经有一条
-	# list relay_domain，若只在「列表为空」时导入，升级时旧清单会丢掉。
-	if [ -s "$SRUN_ETC/v6relay.domains" ]; then
-		_cur=" $(uci -q get srun.compat.relay_domain 2>/dev/null) "
-		while IFS= read -r _d || [ -n "$_d" ]; do
-			_d=$(printf '%s' "$_d" | tr -d '\r' | sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-			[ -n "$_d" ] || continue
-			case "$_cur" in
-				*" $_d "*) : ;;
-				*)
-					uci add_list "srun.compat.relay_domain=$_d"
-					_cur="$_cur$_d "
-					log "relay_domain <- $_d"
-					;;
-			esac
-		done < "$SRUN_ETC/v6relay.domains"
-	fi
-
-	# 中继基址沿用现成的 network.v6relay.ipaddr
-	_v=$(uci -q get network.v6relay.ipaddr 2>/dev/null)
-	if [ -n "$_v" ] && [ "$(uci -q get srun.compat.relay_base_ip)" = "$DEF_RELAY_IP" ]; then
-		uci set "srun.compat.relay_base_ip=$_v"
-		log "relay_base_ip <- network.v6relay.ipaddr ($_v)"
-	fi
-
-	if [ -n "$(uci -q get dhcp.@dnsmasq[0].rebind_domain 2>/dev/null)" ]; then
-		uci set srun.compat.rebind_whitelist=1
-	else
-		uci set srun.compat.rebind_whitelist=0
-	fi
-
-	mkdir -p "${MARKER%/*}" && : > "$MARKER"
+# --------------------------------------------------------- 2. 旧现场只提示
+if [ "$LEGACY" = 1 ]; then
+	log "检测到旧 token/offset 配置：保留原状，不自动迁移。执行 /usr/libexec/srun/migrate.sh --check 查看候选，确认后再用 --confirm。"
 else
-	log "全新安装：使用默认配置，等待填写 token"
+	_account=$(uci -q get srun.main.account 2>/dev/null)
+	if [ -z "$_account" ]; then
+		log "全新/未配置：请到 LuCI「配置」页填写原始账号（本地部分）并选择身份"
+	fi
 fi
 
-# ------------------------------------------------------------------- 3. token
-if [ -f "$TOKEN_FILE" ]; then
-	chmod 600 "$TOKEN_FILE" 2>/dev/null
-	log "token 文件已设为 600"
-else
-	log "提示：/etc/srun.token 不存在，请在 LuCI「配置」页填写 token（16 位小写十六进制）"
-fi
-
-# --------------------------------------------------------------- 4. 提交与提示
+# --------------------------------------------------------------- 3. 提交与提示
 uci commit srun || {
 	log "uci commit srun 失败"
 	exit 1

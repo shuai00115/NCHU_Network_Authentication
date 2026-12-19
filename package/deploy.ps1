@@ -79,7 +79,8 @@ function Get-CoreEntries() {
     Get-ChildItem -LiteralPath $resolved -Recurse -File | ForEach-Object {
         $rel = $_.FullName.Substring($resolved.Length).Replace($Sep, '/')
         $mode = '644'
-        if ($rel -match '\.sh$' -or $rel -match '/uci-defaults/' -or $rel -match '/init\.d/') { $mode = '755' }
+        if ($rel -eq '/etc/config/srun') { $mode = '600' }
+        elseif ($rel -match '\.sh$' -or $rel -match '/uci-defaults/' -or $rel -match '/init\.d/') { $mode = '755' }
         $keep = ($rel -eq '/etc/config/srun')
         $list += (New-Entry $_.FullName $rel $mode $keep)
     }
@@ -238,5 +239,5 @@ Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
 
 Write-Host ''
 Write-Host '提示：第一次 ssh 需要先接受主机指纹（先 ssh root@<router> 登录一次即可）。'
-Write-Host '回滚：删掉 /usr/libexec/srun、/etc/uci-defaults/90_srun、/etc/config/srun 即可；'
-Write-Host '      认证仍由原有 /etc/srun.* 与 /etc/init.d/srun 负责，不受影响。'
+Write-Host '旧配置未确认迁移时仍走旧 wrapper；迁移可用 /usr/libexec/srun/migrate.sh --check / --confirm / --rollback。'
+Write-Host '不要直接删 /etc/srun.*；回滚前先查看 migrate.sh --rollback 的备份。'

@@ -1,5 +1,7 @@
 # Windows PPPoE 测试结果（2026-11-21 21:00 / 最终 21:18）
 
+> **历史记录 · 2026-12-18 协议解释更正**：本文是重构前对抓包/测试的原始记录，保留数据与实验过程作为历史证据。文中“16 位固定 token”“固定 411”“补零 5 位 counter / 固定 43 字节”等协议解释已被 [docs/09-windows-client-analysis-and-refactor.md](../../docs/09-windows-client-analysis-and-refactor.md) 更正：hex 是原始账号本地部分逐字节 +4 的编码，411 是该样本账号的 byte_sum，counter 是 `%x` 不补零，长度随账号/身份/时间变化。本文中的旧模板和配置建议**不得再照做**；现行实现见仓库 README/package README。
+
 > **最终结果（2026-11-21 21:18）：** 后续测试已完成：<code>timeofday</code> 当前 counter 登录成功，固定 <code>00000</code> 失败。  
 > 结论：服务器**确实校验 counter**；Windows 能发送完整 CRLF Name；路由器必须使用“当前本地时间 + 411”。
 

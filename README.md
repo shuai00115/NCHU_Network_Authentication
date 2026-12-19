@@ -2,121 +2,137 @@
 
 [![regression](https://github.com/shuai00115/NCHU_Network_Authentication/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/shuai00115/NCHU_Network_Authentication/actions/workflows/tests.yml)
 
-在 OpenWrt 路由器上自动完成 NCHU 校园网 Srun 的 PPPoE 拨号，并提供 LuCI 管理页面与 ipk 分发的完整方案。
+在 OpenWrt 路由器上自动完成 NCHU 校园网 Srun 的 PPPoE 拨号，并提供 LuCI 管理页面与 ipk 分发。
 
 **个人项目 · 2026.11–2026.12**  
 **验证环境：Redmi AX3000 · OpenWrt 21.02.7 · ipq50xx · pppd 2.4.8 · CHAP-MD5**
 
 > 仅用于本人账号的合法接入，不绕过计费、限速、配额或设备限制。
 
-> **AI 辅助说明**：本项目在开发过程中使用了 AI 辅助编程（包括代码实现、协议分析整理与文档撰写）；功能结论以抓包证据、回归测试和真机验证为准。
+> **AI 辅助说明**：本项目使用 AI 辅助编程（实现、协议分析整理与文档撰写）；功能结论以证据、回归测试和真机验证为准。
+
+> **2026-12-18 协议模型更正（已应用到实现）**：此前把 CHAP Name 中的 16 位十六进制称为“固定 token”、把 411 当作常量，都是误判。[逆向分析与重构依据](docs/09-windows-client-analysis-and-refactor.md) 确认：它是 **原始账号本地部分** 派生的 encoded 值，byte_sum 也随账号改变，counter 不补零、不掩码，也不要求 43 字节。重构后的现行实现使用 account + identity + 共享 codec；旧文档里相关段落均已标注为历史记录。
 
 ## 项目亮点
 
-- **协议分析**：抓包确认 Srun 使用标准 **PPPoE + CHAP-MD5**，不是私有协议。非标准点集中在 43 字节的 CHAP Name：真实 CRLF、5 位十六进制的本地时间 counter、固定的 16 位 token。
-- **长期可用**：用 pppd wrapper 自动生成动态用户名；init.d 负责对时闸门、wrapper 自愈和拨号触发，解决无 RTC 冷启动 E2531、固件升级覆盖 `/usr/sbin/pppd` 等现场问题。
-- **完整交付**：`srun-core` + `luci-app-srun` 两个 ipk、3 个 LuCI 页面（状态 / 配置 / 诊断）、14 项结构化诊断、7 个后端脚本，以及不依赖 OpenWrt SDK 的 Node.js ipk 打包器。
-- **测试记录**：离线回归 **32 场景 / 170 断言**；真机验证记录与仍未验证的边界场景见 [阶段 1 交付总结](docs/07-stage1-luci-app-delivery.md)。
+- **协议分析**：抓包确认标准 **PPPoE + CHAP-MD5**；非标准点只有 CHAP Name，且它是按账号、身份、本地时间动态派生的。
+- **单一编码器**：`/usr/libexec/srun/codec.sh` 是唯一实现；wrapper、状态、诊断、迁移和测试共用它，没有第二份公式。
+- **可回滚迁移**：旧 token/offset 现场在用户明确确认前保持旧 wrapper 与旧文件不动；确认后先备份再切换，可用 `migrate.sh --rollback` 恢复。
+- **长期运行**：保留 pppd wrapper、对时闸门和 wrapper 自愈；无 RTC 时不靠年份单一条件判断时间可信。
+- **完整交付**：`srun-core` + `luci-app-srun`、状态/配置/诊断三页、14 项诊断、脱敏诊断包、Node.js ipk 打包器。
+- **离线回归**：主套件 **39 场景 / 272 断言**，另有 codec 61、wrapper 39、迁移/回滚 94 断言；合计 **466 断言通过**（Windows BusyBox 离线环境实际运行）。用户现场反馈新 account 模型已安装、正常使用；低位 counter 窗口（01:01:25～18:05:24）等边界仍待专门复验。
 
 ### 开发时间线
 
 | 时间 | 里程碑 |
 |---|---|
-| 2026-11-04 | 抓包确认 PPPoE + CHAP-MD5，发现 token 固定且 counter 与时间相关 |
-| 2026-11-21 | 校准 counter = 本地当天秒数 + 411 |
+| 2026-11-04 | 抓包确认 PPPoE + CHAP-MD5，发现旧解释中的 token 固定、counter 与时间相关 |
+| 2026-11-21 | 校准 counter = 本地当天秒数 + 411（当时账户的 byte_sum，仅对该账号成立） |
 | 2026-11-30 | 路由器 pppd wrapper 方案首次自动认证成功 |
-| 2026-12-06 | 完成对时闸门、自愈和校园服务兼容 |
-| 2026-12-13 | LuCI 三页插件化、ipk 打包、32 场景回归测试 |
+| 2026-12-06 | 对时闸门、自愈和校园服务兼容 |
+| 2026-12-13 | LuCI 三页、ipk 打包、32 场景 / 170 断言离线回归 |
+| 2026-12-18 | 改为 account + identity 动态派生；单 codec、显式迁移、动态长度，更新回归为 466 断言 |
 
 ## 工作原理
 
-抓包结论可以写成：
+```text
+account = 原始账号的本地部分（不含 @realm）
+identity = student | teacher | other
+realm = realm_override（高级覆盖，可空）或 codec 按 identity 映射
 
-~~~text
-标准 PPPoE + 标准 CHAP-MD5 + 一个特殊的 CHAP Name
+byte_sum = account 各字节和
+encoded  = account 每个字节 +4 后转两位小写十六进制
+counter  = printf("%x", 本地当天秒数 + byte_sum)   # 不补零、不掩码
+CHAP Name = "{S4}" + counter + 真实CRLF + encoded + "@" + realm
+```
 
-CHAP Name = {S4}<counter:05x>\r\n<16 位 token>@stu.nchu.edu.cn
-counter   = printf('%05x', 本地当天秒数 + 411)
-~~~
-
-几个实测结论：
-
-- Name 中间是真实的 `0d 0a`（不是字面量），总长度 43 字节；
-- counter 随本地时间变化：旧值或固定 `00000` 会返回 `E2531: User not found`；
-- token 固定且敏感，仓库中只保留 `<TOKEN>` 占位符；
-- wrapper 只负责生成 Name；CHAP-MD5、IPCP、IPv6CP 仍由标准 pppd 完成。
+- 以 docs/09 §2.1 与 §2.5 为准。合成向量：`20230001@stu.nchu.edu.cn` 在 `01:02:03` → counter `1013`、encoded `3634363734343435`、42 字节；同账号 `18:05:44` → `10000`、43 字节。
+- 身份映射（只由 codec 维护）：student → `stu.nchu.edu.cn`，teacher → `nchu.edu.cn`，other → `tmp`。
+- 时间固定按校园时区 `Asia/Shanghai`（POSIX `CST-8`）单次采样；路由器全局时区不影响编码。
+- 输入只接受安全可打印 ASCII 本地账号；拒绝空白、控制字符、非 ASCII、`@`、`#`。这是有意比 DLL 更严格的输入契约，不声称支持任意 Unicode/分隔符写法。
+- 动态长度：`4 + len(counter) + 2 + 2*len(account字节) + 1 + len(realm)`。不再有 43 字节或固定 16 位 hex 的硬校验。
 
 ### 架构
 
-~~~text
+```text
 LuCI 状态 / 配置 / 诊断（客户端 JS）
           │ fs.exec
           ▼
   /usr/libexec/srun/*.sh
       ├─ status.sh / diag.sh  → 状态 JSON · 14 项检查 · 脱敏诊断包
-      ├─ apply.sh             → /etc/srun.token | realm | offset | enabled | manual
+      ├─ apply.sh             → UCI → /etc/srun.account | .identity | .realm | enabled | manual
+      ├─ migrate.sh           → 旧 token/offset 的 --check / --confirm / --rollback
       ├─ dial.sh / hangup.sh  → ifup / ifdown wan
+      ├─ codec.sh             → 唯一账号编码器（被 wrapper/lib/status/diag/测试调用）
       └─ relay.sh             → socat（TCP4→TCP6）+ dnsmasq address=
                     │
                     ▼
-  /etc/init.d/srun ─→ 对时闸门 ─→ ifup wan ─→ pppd wrapper
-                                                   │ 生成 43 字节 CHAP Name
+  /etc/init.d/srun ─→ 对时闸门 ─→ ifup wan ─→ /usr/sbin/pppd（wrapper）
+                                                   │ codec 生成动态 Name
                                                    ▼
                                              /usr/sbin/pppd.real
                                              CHAP-MD5 · IPCP · IPv6CP
-~~~
+```
 
 ### 主要模块
 
 | 模块 | 职责 |
 |---|---|
-| [pppd wrapper](router/route-a/pppd-wrapper.sh) | 以 `/usr/sbin/pppd` 安装；读 `/etc/srun.*` 生成 CHAP Name，再从 UCI 读取密码并 `exec` `/usr/sbin/pppd.real` |
-| [srun-core](package/srun-core/files/) | UCI schema、开机 `init.d`，以及 `lib` / `status` / `apply` / `dial` / `hangup` / `relay` / `diag` 7 个脚本 |
-| [luci-app-srun](package/luci-app-srun/) | 状态、配置、诊断三页；token 只写不回显，状态判断全部在后端 Shell |
-| [build-ipk.js](package/build-ipk.js) | 纯 Node.js 打包器，生成 `srun-core` / `luci-app-srun` 两个 ipk（OpenWrt 21.02 的 gzip tar 容器） |
-| [回归测试](package/srun-core/test/README.md) | mock `uci` / `ifstatus` / `ip` 等命令，32 场景 / 170 断言，BusyBox `sh` 可跑 |
-| [diag.sh](package/srun-core/files/usr/libexec/srun/diag.sh) | 14 项检查，`--text` 输出；`--bundle` 生成脱敏诊断包（不含 token 与完整 CHAP Name） |
+| [pppd wrapper](router/route-a/pppd-wrapper.sh) | 以 `/usr/sbin/pppd` 安装；读 account/identity/realm 运行期快照并调用 codec；最后 `exec pppd.real ... user "$NAME" password "$PASSWORD"` |
+| [srun-core](package/srun-core/files/) | UCI schema、`init.d`，以及 lib/status/apply/dial/hangup/relay/diag/codec/migrate 脚本 |
+| [luci-app-srun](package/luci-app-srun/) | 状态、配置、诊断三页；输入原始账号/身份，动态显示 Name 长度；确认迁移不泄露完整账号或 encoded |
+| [build-ipk.js](package/build-ipk.js) | 纯 Node.js 打包器；包含 codec/migrate，`/etc/config/srun` 权限 0600 |
+| [回归测试](package/srun-core/test/README.md) | mock UCI/ifstatus/ip/date 等；主套件 + codec/wrapper/migrate 三个子套件，BusyBox sh 可跑 |
 
 ## 快速开始
 
 ### 环境
 
-- 已验证环境：**Redmi AX3000 / OpenWrt 21.02.7 / ipq50xx / pppd 2.4.8**；其他型号与固件未验证。
-- 需要可 SSH 登录的路由器、可用的 PPPoE WAN，以及本人的 Srun token。
+- 已验证环境：**Redmi AX3000 / OpenWrt 21.02.7 / ipq50xx / pppd 2.4.8**。
+- 已验证路由器为 Redmi AX3000 / OpenWrt 21.02.7 / pppd 2.4.8；新模型需要本人的原始账号、身份类型与宽带密码。
 - 打包只需 Node.js；路由器运行侧不需要 Node.js、Python 或 OpenWrt SDK。
-- 完整的 UCI 字段、前提和回滚步骤见 [package/README.md](package/README.md)。
+- 完整 UCI 字段、接口与迁移步骤见 [package/README.md](package/README.md)。
 
 ### 1. 构建并安装 ipk
 
-~~~powershell
+```powershell
 node package/build-ipk.js
-scp -O package/dist/*.ipk root@192.168.1.1:/tmp/
-ssh root@192.168.1.1 'opkg install /tmp/srun-core_*.ipk /tmp/luci-app-srun_*.ipk'
-~~~
+scp -O package/dist/srun-core_0.2.0-1_all.ipk package/dist/luci-app-srun_0.2.0-1_all.ipk root@192.168.1.1:/tmp/
+ssh root@192.168.1.1 'opkg install /tmp/srun-core_0.2.0-1_all.ipk /tmp/luci-app-srun_0.2.0-1_all.ipk'
+```
 
-生成 `package/dist/` 下的两个 ipk；路由器地址不是 `192.168.1.1` 时请替换。`scp -O` 用于兼容 OpenWrt dropbear 的旧 SCP 协议。
+生成 `package/dist/` 下的两个 0.2.0 ipk；路由器地址不是 `192.168.1.1` 时请替换。`scp -O` 用于兼容 OpenWrt dropbear 的旧 SCP 协议。
+
+- `package/dist/` 里还可能留有旧的 `0.1.0` 包，**安装时请写完整 0.2.0 文件名，不要用 `*.ipk`**。
+- 已装过同版本号的早期 0.2.0 构建时，重新上传后用 `opkg install --force-reinstall /tmp/srun-core_0.2.0-1_all.ipk /tmp/luci-app-srun_0.2.0-1_all.ipk`。不要先 `opkg remove`：旧包卸载会把原版 pppd 放回；最新版 `apply.sh --heal` 已能在 `legacy_pending` 下恢复旧 wrapper（若页面暂时显示 broken，可先看 [package/README.md](package/README.md) 的迁移/重装说明）。
+- 安装后刷新 LuCI（必要时清浏览器缓存）：配置页有「原始账号 / 宽带密码 / 身份 / realm 覆盖」。密码留空=不修改、不回显；保存同时提交 `srun` 和 `network`，不会自动重拨。
 
 ### 2. LuCI 配置
 
-打开 LuCI → **服务 → Srun 校园网认证 → 配置**，确认 token（16 位小写十六进制）、realm（默认 `stu.nchu.edu.cn`）与 counter_offset（默认 `411`）。保存后按提示决定是否重拨——**保存本身不会自动重拨**。
+打开 LuCI → **服务 → Srun 校园网认证 → 配置**，填写**原始账号的本地部分**、选择身份（学生/教师/其他）；高级场景才填 realm 覆盖。需要改宽带密码时，在同一页的「宽带密码」栏填写新密码（留空=不修改，已保存密码不回显）；保存会写入 UCI 的 `network.wan.password`。不用再输入 token，也没有手工 counter offset。保存后自己决定是否立即重拨——**保存本身不会自动重拨**。
 
-> `network.wan.username` 必须为空（由 wrapper 注入），`network.wan.password` 保留在 UCI；token 不写 UCI，只写 `/etc/srun.token`（权限 0600）。
+- `network.wan.username` 必须为空（由 wrapper 注入），宽带密码在配置页填写后仍保存于 UCI 的 `network.wan.password`。
+- `account` 存在 `/etc/config/srun`（0600）；apply 派生 0600 的 `/etc/srun.account`。状态、诊断、日志只显示长度/counter/identity/realm，不显示账号和 encoded。
+- **已有旧配置**：安装新包后先保持原状（`legacy_pending`），配置页会显示确认框并调用 `migrate.sh --check`；只在点击「确认迁移并切换」并成功后才会备份、切换。旧 token/offset 不自动删除，`migrate.sh --rollback [备份ID]` 可以恢复。
 
 ### 3. 自检
 
-~~~sh
+```sh
 /usr/libexec/srun/status.sh --text
 /usr/libexec/srun/diag.sh --text
 /etc/init.d/srun status
-~~~
+/usr/libexec/srun/migrate.sh --check
+```
 
 ### 4. 回归测试
 
-~~~sh
-WORK=./.tmp-test sh package/srun-core/test/run.sh
-~~~
+**本轮实测：主套件 39 场景 / 272 断言；codec 61、wrapper 39、migrate 94；合计 466 断言通过。**
 
-需要 BusyBox；测试覆盖与用例清单见 [测试说明](package/srun-core/test/README.md)。
+```sh
+WORK=./.tmp-test sh package/srun-core/test/run.sh
+```
+
+需要 BusyBox/sh；测试会先跑主场景，再运行 `test-codec.sh`、`test-wrapper.sh`、`test-migrate.sh`。覆盖说明见 [测试说明](package/srun-core/test/README.md)。
 
 ### 其他部署方式
 
@@ -126,56 +142,59 @@ WORK=./.tmp-test sh package/srun-core/test/run.sh
 
 ## 仓库结构
 
-~~~text
+```text
 .
-├── README.md                  # 公开版首页（本文件）
+├── README.md
 ├── package/
-│   ├── srun-core/             # 后端：UCI / init.d / 7 个脚本 / test
+│   ├── srun-core/             # 后端：UCI / init.d / codec/migrate 等脚本 / test
 │   ├── luci-app-srun/         # 前端：3 个 LuCI 页面 + menu + ACL
 │   ├── build-ipk.js           # Node.js ipk 打包器
 │   └── deploy.ps1             # Windows 一键部署
 ├── router/
-│   ├── route-a/               # pppd wrapper / 安装脚本（底层方案）
-│   ├── manual-test/           # 手动 pppd 验证
+│   ├── route-a/               # pppd wrapper / 历史独立安装说明
+│   ├── manual-test/           # 手动 pppd 验证（改调共享 codec）
 │   ├── diagnostics/           # 一键诊断采集
 │   └── v6relay/               # 早期 IPv4→IPv6 中继实现
 ├── captures/
-│   ├── reports/               # 已脱敏的抓包分析报告
+│   ├── reports/               # 已脱敏抓包报告（历史观测；旧解释已更正）
 │   └── ...                    # 原始 pcap 与笔记只在本地，已 gitignore
 ├── docs/                      # 设计、交付、排障与完整项目手册
-└── tools/windows-validation/  # Windows 历史验证工具
-~~~
+└── tools/windows-validation/  # 历史 Windows 验证工具
+```
 
 ## 验证与已知限制
 
-- 核心链路已在真机运行，并记录了 UI 三页、配置保存、中继与认证的验收；[阶段 1 交付总结](docs/07-stage1-luci-app-delivery.md) §6.2 仍列有 6 项待补测场景。
-- 离线回归：32 场景 / 170 断言全过（BusyBox `sh`）。
-- 已验证环境：Redmi AX3000 / OpenWrt 21.02.7 / pppd 2.4.8；换型号、换固件或换账号前请重新验证。
-- **无 RTC**：冷启动时间未同步时 counter 会错；`init.d` 的 `require_time` 对时闸门默认最多等 15 分钟，时间同步前不拨号。
-- **固件升级**：会覆盖 `/usr/sbin/pppd`，`pppd.real` 也可能过期。升级后执行 `rm -f /etc/srun/pppd.real && /etc/init.d/srun heal`。
-- **跨午夜**：wrapper 当前直接 `printf %05x`，未做 `& 0xFFFFF` 掩码，跨午夜行为未实测。
-- **IPv6 中继**：`relay.sh apply` 需手动执行，不自动开机启动；新增 IPv6-only 域名要手动加入；80 端口可能和 uhttpd 冲突，推荐只用 443。
+- **现场验证状态**：用户现场已反馈安装、配置和新 account 模型正常使用；但**尚未在 01:01:25～18:05:24 的低位 counter 窗口专门复验**（该窗口才体现无补零/动态 42 字节），教师/其他身份也没有真实账号可测。重构前阶段 1 的旧模型现场验证记录见 [阶段 1 交付总结](docs/07-stage1-luci-app-delivery.md)，旧 32 场景/170 断言只是历史基线。
+- **无 RTC**：正确时间仍是硬前提；`require_time=1` 会使用固定 UTC+8 的完整日期/epoch 范围闸门，时间同步前不拨号。软件不能替代真机 NTP 检查。
+- **固件升级**：会覆盖 `/usr/sbin/pppd`；self-heal 还会同步 codec 的 /etc 持久副本。升级后仍建议 `rm -f /etc/srun/pppd.real && /etc/init.d/srun heal`。
+- **IPoE / Portal v2**：不是本轮功能；客户端未调用的 UDP 3338 心跳不实现。
+- **IPv6 中继**：`relay.sh apply` 需手动执行，不自动开机启动；80 端口可能和 uhttpd 冲突，推荐只用 443。
 - **打包**：Makefile 没有用 SDK 验证；当前用 `node package/build-ipk.js`。
-- **阶段 2**：C pppd 插件（`srun-name.so`）只有设计，未实现；当前 Route A wrapper 已满足日常使用。
-- 完整的踩坑记录与排错方法论见 [docs/06-pitfalls.md](docs/06-pitfalls.md)。
+- 完整的踩坑与排错见 [docs/06-pitfalls.md](docs/06-pitfalls.md)。
 
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
-| [package/README.md](package/README.md) | 安装 / UCI 配置 / 接口契约 / 升级与回滚 |
-| [docs/07-stage1-luci-app-delivery.md](docs/07-stage1-luci-app-delivery.md) | 阶段 1 交付、接口、真机验证与运维 |
+| [Windows 客户端逆向分析与重构建议](docs/09-windows-client-analysis-and-refactor.md) | 权威依据：真实账号编码、与旧实现的差异、边界和黄金向量 |
+| [重构提示词](docs/10-refactor-prompt.md) | 本轮重构任务的原始提示词 |
+| [rad_user_info 在线核验提示词](docs/11-rad-user-info-prompt.md) | 后续可选改动的需求草稿（尚未实施） |
+| [package/README.md](package/README.md) | 安装 / UCI / 接口契约 / 旧配置迁移与回滚 |
+| [docs/07-stage1-luci-app-delivery.md](docs/07-stage1-luci-app-delivery.md) | 阶段 1 交付与历史真机验收（旧模型结论仅作历史记录） |
+| [docs/00-project-handbook.md](docs/00-project-handbook.md) | 项目手册（历史叙述与现行 state 会明确区分） |
 | [docs/04-ipv6-only-site-fix.md](docs/04-ipv6-only-site-fix.md) | IPv6-only 校园主站与 socat 中继 |
 | [docs/05-campus-services-troubleshooting.md](docs/05-campus-services-troubleshooting.md) | 校园服务 DNS 重绑定 / IPv6 问题排查 |
 | [docs/06-pitfalls.md](docs/06-pitfalls.md) | 踩坑记录与排错方法论 |
-| [captures/README.md](captures/README.md) | 抓包索引与脱敏说明 |
-| [docs/00-project-handbook.md](docs/00-project-handbook.md) | 完整项目手册（旧版 README，含时间线、详细设计与历史方案） |
+| [captures/README.md](captures/README.md) | 抓包索引与脱敏说明（历史观测已更正） |
+| [docs/03-openwrt-roadmap.md](docs/03-openwrt-roadmap.md) | 历史路线图（旧 token 模型仅历史记录） |
+| [docs/08-stage2-c-plugin-prompt.md](docs/08-stage2-c-plugin-prompt.md) | 已撤回的旧 C 插件提示词说明（当前不要执行） |
 
 ## 安全
 
-- 仓库不含真实 token、密码或原始抓包；文档中的账号标识、MAC、终端 IP、CHAP 原始字节已脱敏。
+- 仓库不含真实账号、token、密码或原始抓包；文档/测试只使用合成账号与合成向量。
 - `private/`、pcap 抓包、`.secrets/`、诊断日志、构建产物等已被 [.gitignore](.gitignore) 忽略；不要用 `git add -f` 或网页上传绕过。
-- 不要公开 token、完整 CHAP Name、密码或 pcap；`diag.sh --bundle` 已做脱敏，但外发前仍建议自己检查。
+- 不要公开完整账号、完整 CHAP Name、密码、encoded 或 pcap；`diag.sh --bundle` 会做二次脱敏，但外发前仍建议自己检查。
+- 原始账号保存在 UCI（0600）和 `/etc/srun.account`（0600）；迁移备份目录为 0700。日志/状态/诊断不输出账号或 encoded。
 - 仅用于本人账号合法接入；遵守学校网络使用规定。
 
 ## 许可证
@@ -187,6 +206,6 @@ WORK=./.tmp-test sh package/srun-core/test/run.sh
 <details>
 <summary>English summary</summary>
 
-An OpenWrt/LuCI toolkit for automatic NCHU Srun PPPoE authentication. Packet capture showed that login uses standard PPPoE + CHAP-MD5 with a 43-byte dynamic CHAP username: a time-based five-hex counter, a real CRLF, a 16-character token, and the realm. The project includes a pppd wrapper, an NTP time gate, a self-healing init script, a three-page LuCI app (status / config / diagnostics), IPv4→IPv6 relay support, ipk packaging with Node.js (no SDK), and a 32-scenario / 170-assertion offline regression suite. Tested on Redmi AX3000 with OpenWrt 21.02.7. Development note: AI-assisted programming was used for implementation, protocol-analysis notes and documentation; functional claims were checked against packet captures, regression tests and on-device validation. For personal, legitimate campus network access only.
+An OpenWrt/LuCI toolkit for automatic NCHU Srun PPPoE authentication. Packet capture confirms standard PPPoE + CHAP-MD5. The S4 CHAP Name is derived dynamically by one shared codec from the original local account, identity/realm, and a single local-time sample: (byte_sum = ASCII byte sum of the account; encoded = each account byte +4 as lowercase hex; counter = %x(local seconds of day + byte_sum), with no padding or mask). The project provides an account/identity UCI schema, pppd wrapper, time gate, self-heal, three-page LuCI app, explicit reversible legacy-token migration, IPK packaging with Node.js, and an offline regression suite (39 main scenarios, 466 assertions across main + codec/wrapper/migrate suites in this refactor). Tested on Redmi AX3000 / OpenWrt 21.02.7; the user reports the new account model works in normal-time field use, while the low-counter window (01:01:25–18:05:24) and teacher/other identities still await dedicated on-device verification. For personal, legitimate campus network access only.
 
 </details>

@@ -163,7 +163,7 @@ return view.extend({
 					this.buttons.refresh
 				]),
 				el('div', { 'class': 'alert-message warning', style: 'margin-bottom:1em' },
-					_('操作按钮调用 /usr/libexec/srun/*.sh；拨号前会检查 wrapper / token / 对时闸门，失败原因会直接显示。'))
+					_('操作按钮调用 /usr/libexec/srun/*.sh；拨号前会检查 wrapper / 原始账号与身份 / 对时闸门，失败原因会直接显示。'))
 			]),
 			this.body
 		]);
@@ -282,14 +282,21 @@ return view.extend({
 						el('span', {}, _('本地时间：') + dash((st.time || {}).now))
 					])
 				]),
-				row(_('Name 长度'),
-					dash((st.auth || {}).name_len) + ' / ' + _('期望 ') + dash((st.auth || {}).expected_len) +
+				row(_('Name 长度（实际 / 动态期望）'),
+					dash((st.auth || {}).name_len) + ' / ' + dash((st.auth || {}).expected_len) + _(' 字节') +
 					((st.auth || {}).name_len_ok ? _('　✔') : _('　✘'))),
-				row(_('realm'), dash((st.config || {}).realm)),
-				row(_('token'),
-					(st.auth || {}).token_ok
-						? (_('正常（') + dash((st.auth || {}).token_len) + _(' 字节，权限 ') + dash((st.auth || {}).token_mode) + '）')
-						: (_('不可用：') + dash((st.auth || {}).token_reason))),
+				row(_('counter 位数 / encoded 长度'),
+					dash((st.auth || {}).counter_hex_len) + ' / ' + dash((st.auth || {}).encoded_len) + _(' 字节（值不显示）')),
+				row(_('模型'), dash(st.model)),
+				row(_('身份 / realm'),
+					dash((st.config || {}).identity) + ' / ' + dash((st.config || {}).realm) +
+					((st.config || {}).realm_override ? _('（realm_override 覆盖）') : '')),
+				row(_('原始账号'),
+					(st.config || {}).account_configured
+						? (_('已配置：') + dash((st.config || {}).account_len) + _(' 字节（内容不显示）'))
+						: _('未配置')),
+				row(_('账号编码'),
+					(st.auth || {}).ok ? _('可用（仅按 codec 动态推导）') : (_('不可用：') + dash((st.auth || {}).reason))),
 				row(_('拨号模式'),
 					(st.dial_mode === 'auto' ? _('自动') : _('手动')) +
 					(_('（autodial=') + fmtBool((st.config || {}).autodial) + '）')),

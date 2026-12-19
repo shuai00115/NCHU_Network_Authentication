@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Extract the exact Srun CHAP Name bytes from a pcapng for local PPPoE tests."""
+"""HISTORICAL: extract a captured Srun CHAP Name for pre-2026-12-18 validation.
+
+The old fixed-token/411/43-byte interpretation is superseded by docs/09.
+Do not use this helper to generate current names or publish captured secrets.
+"""
 
 import argparse
 import base64

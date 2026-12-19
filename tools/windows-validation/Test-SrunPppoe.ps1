@@ -1,3 +1,7 @@
+# HISTORICAL Windows validation helper (pre-2026-12-18 token model).
+# DO NOT use its offset/counter assumptions to generate current Srun CHAP names.
+# Current algorithm: docs/09-windows-client-analysis-and-refactor.md + package/srun-core codec.sh
+
 [CmdletBinding()]
 param(
     [string]$ConnectionName = 'SrunTest',

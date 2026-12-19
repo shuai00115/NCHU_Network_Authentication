@@ -10,7 +10,7 @@
 #   1) 已在线          -> 不重复拨号
 #   2) enabled=0       -> wrapper 不会改写 Name，拨了也白拨
 #   3) wrapper 未安装  -> 先点「一键自愈」
-#   4) token 不可用    -> 先填 token
+#   4) 原始账号/身份不可用 -> 先填账号和身份（旧 token/offset 现场仍走旧路径，不阻拦）
 #   5) 时间不可信      -> 会 E2531，等对时或关掉 require_time
 #
 # 输出：{"ok":bool,"message":str,"changed":[],"warnings":[],"pending":bool?}
@@ -64,11 +64,18 @@ if [ "$FORCE" != 1 ]; then
 	[ "$SRUN_WRAPPER_INSTALLED" = 1 ] ||
 		fail "pppd wrapper 未安装（$SRUN_WRAPPER_HOW）：先点「一键自愈」"
 
-	srun_token_check
-	[ "$SRUN_TOKEN_OK" = 1 ] || fail "token 不可用：$SRUN_TOKEN_REASON"
+	if [ "$SRUN_CFG_MODE" = account ]; then
+		[ "$SRUN_WRAPPER_HOW" = legacy-marker ] && fail "pppd 仍是旧 token 模型的 wrapper：先执行一键自愈以切换到账号编码器"
+		srun_auth_describe || fail "原始账号/身份配置不可用：$SRUN_AUTH_REASON"
+	elif [ "$SRUN_CFG_MODE" = legacy ]; then
+		# 未迁移的旧现场：这里的 Name 由已安装的旧 wrapper 生成，新代码不复制旧公式。
+		[ -f "$SRUN_TOKEN_FILE_LEGACY" ] || fail "旧 token 文件缺失，无法以旧配置拨号；请先确认迁移或配置账号"
+	else
+		fail "原始账号尚未配置：请到「配置」页填写账号和身份，或确认迁移旧配置"
+	fi
 
 	if [ "$SRUN_CFG_REQUIRE_TIME" = 1 ] && ! srun_time_ok; then
-		fail "系统时间不可信（year=$(srun_year)）：require_time=1 已拦截拨号（会 E2531），先等 NTP 或在配置页关闭该开关"
+		fail "系统时间未通过完整日期/epoch 可信范围（year=$(srun_year)）：require_time=1 已拦截拨号（会 E2531），先等 NTP 或在配置页关闭该开关"
 	fi
 fi
 

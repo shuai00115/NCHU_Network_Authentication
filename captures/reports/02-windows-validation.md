@@ -1,5 +1,7 @@
 # 抓包01–04 对比分析：S4 用户名结构还原
 
+> **历史记录 · 2026-12-18 协议解释更正**：本文是重构前对抓包/测试的原始记录，保留数据与实验过程作为历史证据。文中“16 位固定 token”“固定 411”“补零 5 位 counter / 固定 43 字节”等协议解释已被 [docs/09-windows-client-analysis-and-refactor.md](../../docs/09-windows-client-analysis-and-refactor.md) 更正：hex 是原始账号本地部分逐字节 +4 的编码，411 是该样本账号的 byte_sum，counter 是 `%x` 不补零，长度随账号/身份/时间变化。本文中的旧模板和配置建议**不得再照做**；现行实现见仓库 README/package README。
+
 > 分析对象：<code>抓包01/02/03.pcapng</code>、<code>抓包04-新鲜.pcapng</code>（2026-11-21 新鲜成功登录）  
 > 结论：所有 CHAP Response 的 **16 位 token 完全一致**；5 位十六进制前缀是**本地时间（秒）+ 411**，不是账号、不是密码哈希，也不是 uptime。  
 > 用户名可以写成：<code>{S4}&lt;(本地秒数+411)的5位hex&gt;\r\n&lt;固定token&gt;@stu.nchu.edu.cn</code>。

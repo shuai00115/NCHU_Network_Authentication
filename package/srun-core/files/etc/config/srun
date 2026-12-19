@@ -1,30 +1,31 @@
 # =============================================================================
 # /etc/config/srun -- Srun（NCHU）校园网认证配置
 #
-# 这份文件是唯一的人工配置入口；运行期文件由 /usr/libexec/srun/apply.sh 生成：
-#   /etc/srun.token    /etc/srun.realm    /etc/srun.offset
+# 唯一的人工配置入口；运行期文件由 /usr/libexec/srun/apply.sh 生成：
+#   /etc/srun.account（0600）  /etc/srun.realm  /etc/srun.identity
 #   /etc/srun.enabled  /etc/srun.manual
 # 修改后执行：
 #   /usr/libexec/srun/apply.sh        # 把 UCI 同步到运行期文件
 #   /etc/init.d/srun restart          # 需要重拨时
 #
-# 后端脚本（status.sh 等）在 UCI 缺项时会回落到旧文件与内置默认值，
-# 因此本文件缺项不会导致认证失败，只是「未被 UI 管理」。
+# 账号编码规则只维护在 /usr/libexec/srun/codec.sh；UI/状态/诊断不得复制公式。
+# /etc/config/srun 含原始账号（可识别个人信息），文件权限必须为 0600。
 # =============================================================================
 
 config srun 'main'
 	# 总开关。0 时不改写 CHAP Name（等价于删除 /etc/srun.enabled）
 	option enabled '1'
 
-	# token 文件路径。wrapper 目前固定读取 /etc/srun.token，
-	# 改成其它路径需要 apply.sh 同步（status.sh 会给出警告）
-	option token_file '/etc/srun.token'
+	# 原始账号的本地部分（不含 @/#，不是 token，也不包含 realm）。
+	# 真正的现场账号只留在路由器，不要提交到仓库、日志或诊断输出。
+	option account ''
 
-	# 认证域：CHAP Name 形如 {S4}<counter>\r\n<token>@<realm>
-	option realm 'stu.nchu.edu.cn'
+	# 身份选择：student | teacher | other
+	#   student -> stu.nchu.edu.cn / teacher -> nchu.edu.cn / other -> tmp
+	option identity 'student'
 
-	# counter 偏移量，0~961176 的十进制整数（不要写前导零：ash 会当八进制）
-	option counter_offset '411'
+	# 高级可选项：留空（默认）= 按 identity 派生 realm；非空时作为显式 realm 覆盖。
+	option realm_override ''
 
 	# 1=对时完成后自动拨号；0=手动（由 UI / init 脚本触发）
 	option autodial '0'
@@ -35,13 +36,10 @@ config srun 'main'
 	# 时间未就绪时是否禁止拨号（1=禁止，避免 E2531）
 	option require_time '1'
 
-	# Name 必须 43 字节（= 28 + len(realm) + 0；realm 15 字节时成立）
-	option verify_name_length '1'
-
-	# wrapper 写入的拨号记录文件（只有时间、counter、name_len，不含 token）
+	# wrapper 写入的拨号记录文件（只有时间、counter、长度、identity、realm）
 	option log_file '/tmp/srun-pppd.log'
 
-	# PPPoE 所在的 network 接口名（扩展项，plan 未列出）
+	# PPPoE 所在的 network 接口名
 	option wan_iface 'wan'
 
 config compat 'compat'

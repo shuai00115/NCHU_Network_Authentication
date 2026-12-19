@@ -1,4 +1,6 @@
 #!/bin/sh /etc/rc.common
+# 历史独立 init：已被 srun-core 的 /etc/init.d/srun 取代；不要用于新安装。
+# 新迁移保护/完整时间闸门只在 srun-core 版本里。
 # /etc/init.d/srun -- Srun PPPoE 认证守护：自愈 + 时间闸门 + 拨号控制
 #
 # 解决三个持久化问题：

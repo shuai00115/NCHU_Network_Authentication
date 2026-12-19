@@ -1,5 +1,7 @@
 # Windows 自带 PPPoE 测试 S4 完整用户名
 
+> **历史验证工具，已停止作为现行方案**：这里记录 2026-11-21 对旧抓包/旧 username 的 Windows 测试，使用过完整 Name/固定 token 和 counter 实验。其协议解释（固定 token、固定 411、固定 43）已被 [docs/09-windows-client-analysis-and-refactor.md](../../docs/09-windows-client-analysis-and-refactor.md) 更正；不得把其中步骤当作现在的用户名生成方法或继续收集真实账号。新模型请使用共享 codec。
+
 > **2026-11-21 实测结果：** <code>timeofday</code> 当前 counter 登录成功；固定 <code>00000</code> 和旧 counter 失败（E2531: User not found）。服务器确实校验 counter。详见 [04-windows-test-results.md](../../captures/reports/04-windows-test-results.md)。
 
 这个目录用来做两件事：

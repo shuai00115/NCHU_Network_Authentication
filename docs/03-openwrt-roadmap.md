@@ -1,5 +1,7 @@
 # OpenWrt 实现下一步：从已验证的 Windows 方案到路由器
 
+> **历史路线图 · 已更正**：本文写于 2026-11-21，保留当时对 Windows 抓包/实现路线的历史认识。文中的“固定 token、5 位 counter、counter_offset=411、固定 43 字节、our_name”等已被 [docs/09-windows-client-analysis-and-refactor.md](09-windows-client-analysis-and-refactor.md) 更正；请以 docs/09 和现行 README/package README 为准，不要把本文的旧公式、UCI 草案或 C 插件伪代码照抄进实现。
+
 > 2026-11-21 状态：Windows 自带 PPPoE 已实测成功；服务器确认会校验 counter。详见 [04-windows-test-results.md](../captures/reports/04-windows-test-results.md)。  
 > 现在可以停止 Windows 侧测试，进入路由器实现。
 

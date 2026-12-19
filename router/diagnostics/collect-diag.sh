@@ -10,7 +10,8 @@
 #   opkg update && opkg install curl
 #
 # 输出：/tmp/srun-diag-<时间戳>.txt
-# 说明：本脚本不读取 /etc/srun.token，uci 输出里的 password 已打码。
+# 说明：本脚本不读取 /etc/srun.account 或旧 /etc/srun.token；network 的 password 已打码。
+# 直接采集的 logread 仍可能含 CHAP Name，公开前请经 diag.sh --bundle 二次脱敏。
 #
 # 版本：2026-12-05c
 #   修复 set -u 下 "ip: parameter not set"（双引号内引用执行期变量导致提前展开）
@@ -179,4 +180,4 @@ sec "done"
 printf 'file: %s (%s bytes)\n' "$OUT" "$(wc -c <"$OUT" 2>/dev/null)" >>"$OUT"
 printf '\nDone: %s\n' "$OUT"
 printf '拷出路由器：  scp root@192.168.1.1:%s .\n' "$OUT"
-printf '只含 IP/耗时/日志，不含 token 与密码。\n'
+printf '只含 IP/耗时/日志的脱敏版请用 diag.sh --bundle；本脚本原文可能含 CHAP 日志。\n'

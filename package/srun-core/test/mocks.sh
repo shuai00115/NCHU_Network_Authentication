@@ -14,15 +14,26 @@ uci() {
 	case "${1:-}" in
 		commit)
 			[ -f "$M_DIR/mock/uci-commit-fail" ] && return 1
+			printf '%s\n' "${2:-}" >> "$M_DIR/mock/uci.commit.calls" 2>/dev/null
 			return 0
 			;;
 		set)
+			_arg=${2:-}; _k=${_arg%%=*}; _v=${_arg#*=}
+			_f="$M_DIR/uci/$(printf '%s' "$_k" | tr '.@[]' '_____')"
+			mkdir -p "$M_DIR/uci" 2>/dev/null
+			printf '%s\n' "$_v" > "$_f" || return 1
+			return 0
+			;;
+		delete)
+			_f="$M_DIR/uci/$(printf '%s' "${2:-}" | tr '.@[]' '_____')"
+			[ -f "$_f" ] || return 1
+			rm -f "$_f"
 			return 0
 			;;
 		add_list)
-			_k=${2%%=*}
-			_v=${2#*=}
+			_k=${2%%=*}; _v=${2#*=}
 			_f="$M_DIR/uci/$(printf '%s' "$_k" | tr '.@[]' '_____')"
+			mkdir -p "$M_DIR/uci" 2>/dev/null
 			if [ -f "$_f" ] && [ -n "$(cat "$_f")" ]; then
 				printf '%s %s\n' "$(cat "$_f")" "$_v" > "$_f"
 			else
@@ -31,8 +42,7 @@ uci() {
 			return 0
 			;;
 		del_list)
-			_k=${2%%=*}
-			_v=${2#*=}
+			_k=${2%%=*}; _v=${2#*=}
 			_f="$M_DIR/uci/$(printf '%s' "$_k" | tr '.@[]' '_____')"
 			[ -f "$_f" ] || return 1
 			printf '%s' "$(cat "$_f")" | tr ' ' '\n' | grep -v -x -F "$_v" > "$_f.tmp" 2>/dev/null
@@ -107,11 +117,13 @@ sleep() { :; }
 pgrep() { [ -f "$M_DIR/mock/ntpd" ] && return 0; return 1; }
 timeout() { shift; "$@"; }
 nslookup() { cat "$M_DIR/mock/nslookup_${1:-}.txt" 2>/dev/null || return 1; }
-# 模拟「无 RTC 冷启动、时间尚未同步」
+# 模拟「无 RTC 冷启动、时间尚未同步」；正常用例用 SRUN_CODEC_TEST_NOW 注入。
 date() {
-	if [ "${1:-}" = "+%Y" ] && [ -f "$M_DIR/mock/badtime" ]; then
-		printf '1970\n'
-		return 0
+	if [ -f "$M_DIR/mock/badtime" ]; then
+		case "${1:-}" in
+			+%Y) printf '1970\n'; return 0 ;;
+			'+%Y-%m-%d %H:%M:%S %H %M %S %s %Z') printf '1970-01-01 00:00:00 00 00 00 0 UTC\n'; return 0 ;;
+		esac
 	fi
 	command date "$@"
 }

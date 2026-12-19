@@ -5,10 +5,11 @@
 set -eu
 
 WAN_DEV="${WAN_DEV:-eth0}"
-TOKEN_FILE="${TOKEN_FILE:-/etc/srun.token}"
-REALM="${REALM:-stu.nchu.edu.cn}"
 PPPD="${PPPD:-/usr/sbin/pppd}"
 PLUGIN="${PLUGIN:-/usr/lib/pppd/2.4.8/rp-pppoe.so}"
+SRUN_CODEC="${SRUN_CODEC:-/usr/libexec/srun/codec.sh}"
+ACCOUNT_FILE="${ACCOUNT_FILE:-/etc/srun.account}"
+REALM_FILE="${REALM_FILE:-/etc/srun.realm}"
 
 if [ ! -x "$PPPD" ]; then
     echo "ERROR: $PPPD not found or not executable" >&2
@@ -19,45 +20,43 @@ if [ ! -f "$PLUGIN" ]; then
     echo "Adjust PLUGIN=... or check ppp-mod-pppoe." >&2
     exit 1
 fi
-if [ ! -f "$TOKEN_FILE" ]; then
-    echo "ERROR: token file not found: $TOKEN_FILE" >&2
-    echo "Create it locally, do not paste the token into chat." >&2
+if [ ! -f "$SRUN_CODEC" ]; then
+    echo "ERROR: shared codec not found: $SRUN_CODEC" >&2
     exit 1
 fi
-
-TOKEN=$(cat "$TOKEN_FILE")
-case "$TOKEN" in
-    *[!0-9a-f]*|'')
-        echo "ERROR: token must be 16 lowercase hex characters" >&2
-        exit 1
-        ;;
-esac
-if [ "${#TOKEN}" -ne 16 ]; then
-    echo "ERROR: token length is ${#TOKEN}, expected 16" >&2
+. "$SRUN_CODEC" || exit 1
+if [ ! -r "$ACCOUNT_FILE" ] || [ ! -r "$REALM_FILE" ]; then
+    echo "ERROR: account/realm runtime files missing; run apply.sh first" >&2
     exit 1
 fi
+ACCOUNT=$(cat "$ACCOUNT_FILE")
+REALM=$(cat "$REALM_FILE")
 
-# Local time of day. Set timezone to Asia/Shanghai first.
-H=$(date +%H); M=$(date +%M); S=$(date +%S)
-H=${H#0}; M=${M#0}; S=${S#0}
-[ -n "$H" ] || H=0
-[ -n "$M" ] || M=0
-[ -n "$S" ] || S=0
-SOD=$((H*3600 + M*60 + S))
-COUNTER=$(printf '%05x' $((SOD + 411)))
-NAME=$(printf '{S4}%s\r\n%s@%s' "$COUNTER" "$TOKEN" "$REALM")
-NAME_LEN=${#NAME}
+# 只使用共享 codec；时间由 codec 固定按 Asia/Shanghai 单次采样。
+srun_codec_time_sample || { echo "ERROR: cannot sample local time" >&2; exit 1; }
+if ! srun_codec_time_ok; then
+    echo "ERROR: system time is not plausible; wait for NTP first" >&2
+    exit 1
+fi
+meta=$(srun_codec_describe "$ACCOUNT" "$REALM" "$SRUN_CODEC_NOW_H" "$SRUN_CODEC_NOW_M" "$SRUN_CODEC_NOW_S") || {
+    echo "ERROR: invalid account/identity configuration" >&2
+    exit 1
+}
+set -- $meta
+COUNTER=$2
+NAME_LEN=$5
+EXPECTED_LEN=$6
+if [ "$NAME_LEN" != "$EXPECTED_LEN" ]; then
+    echo "ERROR: dynamic CHAP Name length mismatch" >&2
+    exit 1
+fi
+NAME=$(srun_codec_build_name "$ACCOUNT" "$REALM" "$SRUN_CODEC_NOW_H" "$SRUN_CODEC_NOW_M" "$SRUN_CODEC_NOW_S") || exit 1
 
-echo "timezone : $(date '+%Y-%m-%d %H:%M:%S %Z')"
+echo "timezone : $SRUN_CODEC_NOW_TS"
 echo "counter  : $COUNTER"
-echo "name_len : $NAME_LEN (must be 43)"
+echo "name_len : $NAME_LEN (dynamic expected $EXPECTED_LEN)"
 echo "wan_dev  : $WAN_DEV"
 echo
-if [ "$NAME_LEN" -ne 43 ]; then
-    echo "ERROR: unexpected Name length; check token/realm." >&2
-    exit 1
-fi
-
 echo "This will stop the current WAN and run one foreground pppd attempt."
 echo "SSH over LAN only; do not run this over a WAN SSH session."
 if command -v stty >/dev/null 2>&1; then

@@ -5,7 +5,7 @@
 1. **能上外网，但学校主站打不开**（部分子站正常）；
 2. **学校认证平台的流量统计一直是 0 byte**。
 
-本目录不含敏感信息；采集脚本不读取 token，uci 输出中的密码会打码。
+本目录的脚本不含凭据；采集脚本不读取 `/etc/srun.account` 或旧 token，uci network 输出中的密码会打码。直接采集的 logread 原文仍可能含旧 CHAP Name，公开前请用 `/usr/libexec/srun/diag.sh --bundle` 的二次脱敏或自行检查。
 
 ---
 

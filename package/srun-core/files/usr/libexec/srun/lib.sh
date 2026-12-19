@@ -4,20 +4,19 @@
 #
 # 被 status.sh / apply.sh / dial.sh / hangup.sh / diag.sh / relay.sh source。
 #
-# 设计约束（依据 docs/C-PPPD-PLUGIN-PLAN.md 与生产实测）：
+# 设计约束（依据 docs/09-windows-client-analysis-and-refactor.md）：
 #   1) 只依赖 busybox + OpenWrt 基础工具；不依赖 jq / python / lua / curl。
-#   2) 任何函数都不输出 token / password；日志只出现 counter 与长度。
-#   3) 配置读取优先级：UCI > /etc/srun.* 旧文件 > 内置默认值。
-#      既保证「已有生产配置升级零配置迁移」，也让脚本在 uci-defaults 执行前可用。
+#   2) 任何函数都不输出完整账号 / encoded / password；日志只出现 counter 与长度。
+#   3) 普通配置以 UCI 为唯一人工来源；未迁移的旧现场由 legacy_pending 保留原状。
 #   4) 不用 set -e / set -u：单项检查失败只能降级为 warning
 #      （router/diagnostics/collect-diag.sh 曾被 set -u 直接打断）。
 #   5) 所有内部命令都带 2>/dev/null 且只通过 $(...) 取值，
 #      保证内部输出不会漏进调用者 stdout（status.sh 的 stdout 必须是纯 JSON）。
 #
-# 版本：0.1.0（阶段 1）
+# 版本：0.2.0（账号动态派生）
 # =============================================================================
 
-SRUN_VER=0.1.0
+SRUN_VER=0.2.0
 SRUN_UCI_NAME=srun
 
 # ---- 路径常量（可用环境变量覆盖：仅用于离线测试与打包适配）------------------
@@ -31,6 +30,8 @@ SRUN_WRAPPER_SRC_MAIN=${SRUN_WRAPPER_SRC_MAIN:-$SRUN_ETC/srun/pppd-wrapper.sh}
 SRUN_WRAPPER_SRC_PKG=${SRUN_WRAPPER_SRC_PKG:-/usr/share/srun/pppd-wrapper.sh}
 SRUN_INITD=${SRUN_INITD:-/etc/init.d/srun}
 SRUN_V6RELAY_DOMAINS=${SRUN_V6RELAY_DOMAINS:-$SRUN_ETC/v6relay.domains}
+SRUN_CODEC=${SRUN_CODEC:-/usr/libexec/srun/codec.sh}
+SRUN_CODEC_PERSIST=${SRUN_CODEC_PERSIST:-$SRUN_ETC/srun/codec.sh}
 
 [ -n "${SRUN_WRAPPER_MARKER:-}" ] || SRUN_WRAPPER_MARKER="Route A: pppd wrapper"
 
@@ -38,50 +39,50 @@ SRUN_ENABLED_FILE=$SRUN_ETC/srun.enabled
 SRUN_MANUAL_FILE=$SRUN_ETC/srun.manual
 SRUN_REALM_FILE=$SRUN_ETC/srun.realm
 SRUN_OFFSET_FILE=$SRUN_ETC/srun.offset
+SRUN_ACCOUNT_FILE=$SRUN_ETC/srun.account
+SRUN_IDENTITY_FILE=$SRUN_ETC/srun.identity
 SRUN_TOKEN_FILE_LEGACY=$SRUN_ETC/srun.token
+SRUN_ACCOUNT_MODE_MARKER=$SRUN_ETC/srun/.account-mode
+
+# codec.sh 是唯一编码实现。找不到时下面的 codec 调用会返回非零，
+# 由状态/诊断明确报缺失，不会退回旧公式。
+[ -f "$SRUN_CODEC" ] && . "$SRUN_CODEC"
 
 # ---- 默认值（必须与 /etc/config/srun 保持一致）-----------------------------
 SRUN_DEF_ENABLED=1
-SRUN_DEF_TOKEN_FILE=$SRUN_ETC/srun.token
-SRUN_DEF_REALM=stu.nchu.edu.cn
-SRUN_DEF_OFFSET=411
+SRUN_DEF_ACCOUNT=''
+SRUN_DEF_IDENTITY=student
+SRUN_DEF_REALM_OVERRIDE=''
 SRUN_DEF_AUTODIAL=0
 SRUN_DEF_WAIT_SECONDS=900
 SRUN_DEF_REQUIRE_TIME=1
-SRUN_DEF_VERIFY_NAME_LENGTH=1
 SRUN_DEF_LOG_FILE=$SRUN_TMP/srun-pppd.log
 SRUN_DEF_WAN_IFACE=wan
-SRUN_MIN_YEAR=2025
-
-# CHAP Name = "{S4}" + counter(5) + CRLF(2) + token(16) + "@" + realm
-# 固定部分 4+5+2+16+1 = 28 字节；realm=stu.nchu.edu.cn(15) => Name 共 43 字节
-SRUN_NAME_FIXED_LEN=28
-SRUN_NAME_EXPECTED_LEN=43
 
 # ---- 配置快照（srun_cfg_load 填充；这里先给默认，单独 source 也能用）-------
 SRUN_CFG_UCI=0
 SRUN_CFG_SOURCE=defaults
 SRUN_CFG_ENABLED=$SRUN_DEF_ENABLED
-SRUN_CFG_TOKEN_FILE=$SRUN_DEF_TOKEN_FILE
-SRUN_CFG_REALM=$SRUN_DEF_REALM
-SRUN_CFG_OFFSET_RAW=$SRUN_DEF_OFFSET
+SRUN_CFG_ACCOUNT=$SRUN_DEF_ACCOUNT
+SRUN_CFG_IDENTITY=$SRUN_DEF_IDENTITY
+SRUN_CFG_REALM_OVERRIDE=$SRUN_DEF_REALM_OVERRIDE
+SRUN_CFG_REALM=
+SRUN_CFG_MODE=unconfigured
+SRUN_CFG_LEGACY_PENDING=0
 SRUN_CFG_AUTODIAL=$SRUN_DEF_AUTODIAL
 SRUN_CFG_WAIT_SECONDS=$SRUN_DEF_WAIT_SECONDS
 SRUN_CFG_REQUIRE_TIME=$SRUN_DEF_REQUIRE_TIME
-SRUN_CFG_VERIFY_NAME_LENGTH=$SRUN_DEF_VERIFY_NAME_LENGTH
 SRUN_CFG_LOG_FILE=$SRUN_DEF_LOG_FILE
 SRUN_CFG_WAN_IFACE=$SRUN_DEF_WAN_IFACE
-
-# token 校验结果（srun_token_check 填充）；SRUN_TOKEN_VALUE 只用于日志脱敏，绝不上屏
-SRUN_TOKEN_OK=0
-SRUN_TOKEN_LEN=0
-SRUN_TOKEN_MODE=""
-SRUN_TOKEN_REASON=""
-SRUN_TOKEN_VALUE=""
 
 # wrapper 检查结果（srun_wrapper_state 填充）
 SRUN_WRAPPER_INSTALLED=0
 SRUN_WRAPPER_HOW=none
+
+# 同一次时间采样在 status/diag 内复用；时间闸门会强制重新采样。
+SRUN_TIME_CACHED=0
+SRUN_AUTH_DESCRIBED=0
+SRUN_AUTH_OK=0
 
 # =============================================================================
 # 基础工具
@@ -180,17 +181,25 @@ srun_json_scalar() {
 }
 
 # =============================================================================
-# 脱敏（安全要求 5：日志里不出现完整 CHAP Name / token）
+# 脱敏（安全要求 5：日志里不出现完整账号 / encoded / CHAP Name）。
+# 不依赖“内存里有旧 token”的假设：遇到 {S4} 就把本行剩余部分截掉；
+# CHAP Name 含真实 CRLF 时，pcap 文本化会拆成下一行，因此下一行若是
+# hex@realm 续行也一并遮掉。
 # =============================================================================
 srun_redact() {
-	local _t _in
-	_in=${1:-}
-	_t=${SRUN_TOKEN_VALUE:-}
-	if [ -n "$_t" ]; then
-		printf '%s' "$_in" | sed -e "s/$_t/<token>/g" -e 's/{S4}[^[:space:]]*/{S4}<redacted>/g'
-	else
-		printf '%s' "$_in" | sed -e 's/{S4}[^[:space:]]*/{S4}<redacted>/g'
-	fi
+	printf '%s' "${1:-}" | awk '
+		BEGIN { skip = 0 }
+		{
+			if (skip) {
+				if ($0 ~ /^[0-9a-fA-F]+@/) { print "<redacted-continuation>"; skip = 0; next }
+				skip = 0
+			}
+			i = index($0, "{S4}")
+			if (i > 0) {
+				print substr($0, 1, i - 1) "{S4}<redacted>"
+				skip = 1
+			} else print $0
+		}'
 }
 
 # =============================================================================
@@ -229,24 +238,29 @@ srun_dhcp_lan_get() { uci -q get "dhcp.lan.$1" 2>/dev/null; }
 # =============================================================================
 srun_runtime_get() { srun_trim "$(cat "$1" 2>/dev/null)"; }
 
-# 是否存在任何旧部署痕迹（/etc/srun.*）
-srun_legacy_present() {
-	local _f
-	for _f in "$SRUN_ENABLED_FILE" "$SRUN_MANUAL_FILE" "$SRUN_REALM_FILE" "$SRUN_OFFSET_FILE" "$SRUN_TOKEN_FILE_LEGACY"; do
-		[ -e "$_f" ] && return 0
-	done
+# 是否还有尚未确认迁移的旧模型现场。只看旧模型专属痕迹，不看
+# /etc/srun.enabled、manual 等新模型也使用的标记。
+srun_legacy_pending_detect() {
+	[ -n "${SRUN_CFG_ACCOUNT:-}" ] && return 1
+	[ -e "$SRUN_ACCOUNT_MODE_MARKER" ] && return 1
+	[ -e "$SRUN_TOKEN_FILE_LEGACY" ] && return 0
+	[ -e "$SRUN_OFFSET_FILE" ] && return 0
+	[ -n "$(srun_uci_get main counter_offset)" ] && return 0
+	[ -n "$(srun_uci_get main token_file)" ] && return 0
 	return 1
 }
 
 srun_cfg_load() {
-	local _v
+	local _v _id _ov
 
+	SRUN_AUTH_DESCRIBED=0
+	SRUN_TIME_CACHED=0
 	SRUN_CFG_UCI=0
 	SRUN_CFG_SOURCE=defaults
 	if [ -f "$SRUN_UCI_FILE" ] && srun_have uci && uci -q get "$SRUN_UCI_NAME.main" >/dev/null 2>&1; then
 		SRUN_CFG_UCI=1
 		SRUN_CFG_SOURCE=uci
-	elif srun_legacy_present; then
+	elif [ -e "$SRUN_ACCOUNT_FILE" ] || [ -e "$SRUN_TOKEN_FILE_LEGACY" ] || [ -e "$SRUN_OFFSET_FILE" ]; then
 		SRUN_CFG_SOURCE=legacy
 	fi
 
@@ -257,26 +271,39 @@ srun_cfg_load() {
 		if [ -f "$SRUN_ENABLED_FILE" ]; then SRUN_CFG_ENABLED=1; else SRUN_CFG_ENABLED=0; fi
 	fi
 
-	# token_file（wrapper 固定读 /etc/srun.token，自定义路径由 apply.sh 同步）
-	SRUN_CFG_TOKEN_FILE=$(srun_cfg token_file "$SRUN_DEF_TOKEN_FILE")
-
-	# realm：UCI > /etc/srun.realm > 默认
+	# account 是唯一的新模型账号来源；UCI 不可用时才兼容从运行期快照读取。
 	if [ "$SRUN_CFG_UCI" = 1 ]; then
-		_v=$(srun_uci_get main realm)
+		SRUN_CFG_ACCOUNT=$(srun_uci_get main account)
+		_id=$(srun_uci_get main identity)
+		_ov=$(srun_uci_get main realm_override)
 	else
+		SRUN_CFG_ACCOUNT=$(cat "$SRUN_ACCOUNT_FILE" 2>/dev/null)
+		_id=$(srun_runtime_get "$SRUN_IDENTITY_FILE")
+		_ov=''
+	fi
+	SRUN_CFG_IDENTITY=$(srun_trim "$_id")
+	[ -n "$SRUN_CFG_IDENTITY" ] || SRUN_CFG_IDENTITY=$SRUN_DEF_IDENTITY
+	SRUN_CFG_REALM_OVERRIDE=$(srun_trim "$_ov")
+
+	SRUN_CFG_MODE=unconfigured
+	SRUN_CFG_LEGACY_PENDING=0
+	if [ -n "$SRUN_CFG_ACCOUNT" ]; then
+		SRUN_CFG_MODE=account
+	elif srun_legacy_pending_detect; then
+		SRUN_CFG_MODE=legacy
+		SRUN_CFG_LEGACY_PENDING=1
+	fi
+
+	# 有效 realm 只由共享 codec 解析。legacy 模式仍显示旧 realm（仅供状态/兼容项），
+	# 但不参与新 Name 生成，也不会回退成任何新编码公式。
+	if [ "$SRUN_CFG_MODE" = legacy ]; then
 		_v=$(srun_runtime_get "$SRUN_REALM_FILE")
-	fi
-	[ -n "$_v" ] || _v=$SRUN_DEF_REALM
-	SRUN_CFG_REALM=$(srun_trim "$_v")
-
-	# counter_offset：UCI > /etc/srun.offset > 默认（保留原始文本，前导零要能报出来）
-	if [ "$SRUN_CFG_UCI" = 1 ]; then
-		_v=$(srun_uci_get main counter_offset)
+		[ -n "$_v" ] || _v=$(srun_uci_get main realm)
+		[ -n "$_v" ] || _v=$(srun_codec_identity_realm student 2>/dev/null)
+		SRUN_CFG_REALM=$(srun_trim "$_v")
 	else
-		_v=$(srun_runtime_get "$SRUN_OFFSET_FILE")
+		SRUN_CFG_REALM=$(srun_codec_resolve_realm "$SRUN_CFG_IDENTITY" "$SRUN_CFG_REALM_OVERRIDE" 2>/dev/null)
 	fi
-	[ -n "$_v" ] || _v=$SRUN_DEF_OFFSET
-	SRUN_CFG_OFFSET_RAW=$(srun_trim "$_v")
 
 	# autodial：UCI 优先；旧部署由 /etc/srun.manual 反推（存在=手动）
 	if [ "$SRUN_CFG_UCI" = 1 ]; then
@@ -288,54 +315,11 @@ srun_cfg_load() {
 	fi
 
 	SRUN_CFG_REQUIRE_TIME=$(srun_bool01 "$(srun_cfg require_time "$SRUN_DEF_REQUIRE_TIME")")
-	SRUN_CFG_VERIFY_NAME_LENGTH=$(srun_bool01 "$(srun_cfg verify_name_length "$SRUN_DEF_VERIFY_NAME_LENGTH")")
 	SRUN_CFG_WAIT_SECONDS=$(srun_cfg wait_seconds "$SRUN_DEF_WAIT_SECONDS")
 	SRUN_CFG_LOG_FILE=$(srun_cfg log_file "$SRUN_DEF_LOG_FILE")
 	SRUN_CFG_WAN_IFACE=$(srun_cfg wan_iface "$SRUN_DEF_WAN_IFACE")
 
 	srun_is_num "$SRUN_CFG_WAIT_SECONDS" || SRUN_CFG_WAIT_SECONDS=$SRUN_DEF_WAIT_SECONDS
-	return 0
-}
-
-# =============================================================================
-# token（只校验，绝不输出内容）
-# =============================================================================
-srun_token_check() {
-	local _p _t _n _m
-	SRUN_TOKEN_OK=0
-	SRUN_TOKEN_LEN=0
-	SRUN_TOKEN_REASON=""
-	SRUN_TOKEN_VALUE=""
-	SRUN_TOKEN_MODE=""
-	_p=$SRUN_CFG_TOKEN_FILE
-	[ -n "$_p" ] || _p=$SRUN_DEF_TOKEN_FILE
-
-	if [ ! -f "$_p" ]; then
-		SRUN_TOKEN_REASON="token 文件不存在：$_p"
-		return 1
-	fi
-	_m=$(srun_file_mode "$_p")
-	[ -n "$_m" ] && SRUN_TOKEN_MODE=$_m
-
-	_t=$(srun_trim "$(cat "$_p" 2>/dev/null)")
-	_n=${#_t}
-	SRUN_TOKEN_LEN=$_n
-	if [ "$_n" -eq 0 ]; then
-		SRUN_TOKEN_REASON="token 为空：$_p"
-		return 1
-	fi
-	case "$_t" in
-		*[!0-9a-f]*)
-			SRUN_TOKEN_REASON="token 必须是小写十六进制（长度 $_n，含非法字符）"
-			return 1
-			;;
-	esac
-	if [ "$_n" -ne 16 ]; then
-		SRUN_TOKEN_REASON="token 长度 $_n，应为 16"
-		return 1
-	fi
-	SRUN_TOKEN_OK=1
-	SRUN_TOKEN_VALUE=$_t
 	return 0
 }
 
@@ -366,29 +350,43 @@ srun_file_mode() {
 }
 
 # =============================================================================
-# 时间 / counter / Name 长度
+# 时间 / 账号派生摘要（计算全部委托 codec.sh；这里只缓存一次采样）
 # =============================================================================
-srun_year() { date +%Y 2>/dev/null; }
-srun_now_ts() { date '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null; }
-srun_epoch() { date +%s 2>/dev/null; }
-
-# 系统时间是否可信（无 RTC 的板子冷启动时 year 会是 1970/2024）
-srun_time_ok() {
-	local _y
-	_y=$(srun_year)
-	srun_is_num "$_y" || return 1
-	[ "$_y" -ge "$SRUN_MIN_YEAR" ] 2>/dev/null || return 1
+srun_time_sample() {
+	[ "${SRUN_TIME_CACHED:-0}" = 1 ] && return 0
+	srun_codec_time_sample || return 1
+	SRUN_TIME_CACHED=1
 	return 0
 }
 
-# 一天中的秒数（显式十进制化：date +%H 可能返回 08，ash 会当八进制报错）
+# 对时闸门必须重新采样，否则 init 的等待循环会永远读同一个旧时间。
+srun_time_resample() {
+	SRUN_TIME_CACHED=0
+	SRUN_AUTH_DESCRIBED=0
+	srun_time_sample
+}
+
+srun_year() { srun_time_sample || return 1; printf '%s' "${SRUN_CODEC_NOW_YEAR:-}"; }
+srun_now_ts() { srun_time_sample || return 1; printf '%s' "${SRUN_CODEC_NOW_TS:-}"; }
+srun_epoch() { srun_time_sample || return 1; printf '%s' "${SRUN_CODEC_NOW_EPOCH:-}"; }
+
+# 基于当前缓存采样检查完整日期、数值范围和 epoch 下限（不只比较年份）。
+srun_time_ok_current() {
+	[ "${SRUN_TIME_CACHED:-0}" = 1 ] || return 1
+	srun_codec_time_ok
+}
+
+# 系统时间是否可信（无 RTC 的板子冷启动时 year 会是 1970/2024）。
+# 每次调用都重新采样，保证等待对时的循环能观察到时间变化。
+srun_time_ok() {
+	srun_time_resample || return 1
+	srun_time_ok_current
+}
+
+# 一天中的秒数：只从 codec 的同一快照取，不再次调用 date。
 srun_sod() {
-	local _h _m _s
-	set -- $(date '+%H %M %S' 2>/dev/null)
-	_h=$(srun_strip_zero "${1:-0}")
-	_m=$(srun_strip_zero "${2:-0}")
-	_s=$(srun_strip_zero "${3:-0}")
-	printf '%s' "$(( _h * 3600 + _m * 60 + _s ))"
+	srun_time_sample || return 1
+	printf '%s' "$(( ${SRUN_CODEC_NOW_H:-0} * 3600 + ${SRUN_CODEC_NOW_M:-0} * 60 + ${SRUN_CODEC_NOW_S:-0} ))"
 }
 
 # "HH:MM:SS" -> 秒
@@ -407,36 +405,59 @@ srun_sod_from_hms() {
 	printf '%s' "$(( _h * 3600 + _m * 60 + _s ))"
 }
 
-# 报告用：与 wrapper 读到的原始文本一致（可能含前导零）
-srun_offset_raw() { printf '%s' "${SRUN_CFG_OFFSET_RAW:-$SRUN_DEF_OFFSET}"; }
-
-# 计算用：十进制化后的 offset
-srun_offset_norm() {
-	local _o
-	_o=$SRUN_CFG_OFFSET_RAW
-	srun_is_num "$_o" || _o=$SRUN_DEF_OFFSET
-	printf '%s' "$(srun_strip_zero "$_o")"
-}
-
-# counter = (sod + offset)，printf %05x 补 5 位。
-# 与 router/route-a/pppd-wrapper.sh 的算法逐字一致：没有 & 0xFFFFF 掩码。
-# plan 里提到过掩码，但 wrapper 没有加；UI 必须预测 wrapper 的真实行为，
-# 所以这里也不加。合法 offset 区间由 srun_validate 保证不超过 5 位十六进制。
-srun_counter_now() {
-	local _o _s _c
-	_o=$(srun_offset_norm)
-	case "$_o" in ''|*[!0-9]*) _o=$SRUN_DEF_OFFSET ;; esac
-	_s=$(srun_sod)
-	case "$_s" in ''|*[!0-9]*) _s=0 ;; esac
-	_c=$(( _s + _o ))
-	printf '%05x' "$_c"
-}
-
-# Name 长度只由 realm 长度决定（token 固定 16 字节），因此不必拼接、不必读 token
-srun_name_len() {
-	local _r
-	_r=$SRUN_CFG_REALM
-	printf '%s' "$(( SRUN_NAME_FIXED_LEN + ${#_r} ))"
+# 新模型当前 Name 的动态摘要。只写长度与 counter，绝不写账号/encoded/Name。
+# 成功时设置：OK BYTE_SUM COUNTER COUNTER_LEN ENCODED_LEN NAME_LEN EXPECTED_LEN
+srun_auth_describe() {
+	local _d
+	if [ "${SRUN_AUTH_DESCRIBED:-0}" = 1 ]; then
+		[ "$SRUN_AUTH_OK" = 1 ]
+		return $?
+	fi
+	SRUN_AUTH_DESCRIBED=1
+	SRUN_AUTH_OK=0
+	SRUN_AUTH_REASON=""
+	SRUN_AUTH_BYTE_SUM=""
+	SRUN_AUTH_COUNTER=""
+	SRUN_AUTH_COUNTER_LEN=""
+	SRUN_AUTH_ENCODED_LEN=""
+	SRUN_AUTH_NAME_LEN=""
+	SRUN_AUTH_EXPECTED_LEN=""
+	if [ "$SRUN_CFG_MODE" != account ]; then
+		SRUN_AUTH_REASON="尚未完成账号配置/旧配置迁移"
+		return 1
+	fi
+	if [ -z "$SRUN_CFG_ACCOUNT" ]; then
+		SRUN_AUTH_REASON="原始账号为空"
+		return 1
+	fi
+	if [ -z "$SRUN_CFG_REALM" ]; then
+		SRUN_AUTH_REASON="identity 或 realm_override 解析出的 realm 非法"
+		return 1
+	fi
+	srun_time_sample || {
+		SRUN_AUTH_REASON="无法取得本地时间样本"
+		return 1
+	}
+	_d=$(srun_codec_describe "$SRUN_CFG_ACCOUNT" "$SRUN_CFG_REALM" \
+		"${SRUN_CODEC_NOW_H:-}" "${SRUN_CODEC_NOW_M:-}" "${SRUN_CODEC_NOW_S:-}" 2>/dev/null) || {
+		if ! srun_codec_account_ok "$SRUN_CFG_ACCOUNT"; then
+			SRUN_AUTH_REASON="原始账号本地部分含非法字符（不允许空白、控制字符、@、# 或非 ASCII）"
+		elif ! srun_codec_realm_ok "$SRUN_CFG_REALM"; then
+			SRUN_AUTH_REASON="identity 或 realm_override 解析出的 realm 非法"
+		else
+			SRUN_AUTH_REASON="账号编码器拒绝了当前输入或时间样本"
+		fi
+		return 1
+	}
+	set -- $_d
+	SRUN_AUTH_BYTE_SUM=$1
+	SRUN_AUTH_COUNTER=$2
+	SRUN_AUTH_COUNTER_LEN=$3
+	SRUN_AUTH_ENCODED_LEN=$4
+	SRUN_AUTH_NAME_LEN=$5
+	SRUN_AUTH_EXPECTED_LEN=$6
+	SRUN_AUTH_OK=1
+	return 0
 }
 
 # =============================================================================
@@ -463,7 +484,12 @@ srun_wrapper_state() {
 	[ -f "$SRUN_PPPD" ] || return 1
 	if grep -qF "$SRUN_WRAPPER_MARKER" "$SRUN_PPPD" 2>/dev/null; then
 		SRUN_WRAPPER_INSTALLED=1
-		SRUN_WRAPPER_HOW=marker
+		if grep -qF 'srun_codec_build_name' "$SRUN_PPPD" 2>/dev/null; then
+			SRUN_WRAPPER_HOW=marker
+		else
+			# 未迁移时这是正常的旧 wrapper；account 模型下必须被替换。
+			SRUN_WRAPPER_HOW=legacy-marker
+		fi
 		return 0
 	fi
 	_src=$(srun_wrapper_src) || {
@@ -577,40 +603,26 @@ srun_resolve6() {
 }
 
 # =============================================================================
-# 校验：每行一条纯文本问题（不含 token）。diag.sh 复用同一套判断。
+# 校验：每行一条纯文本问题（不含 token / 完整账号 / encoded）。
+# diag.sh 复用同一套判断。
 # =============================================================================
 srun_validate() {
-	local _realm _off _norm
+	local _m
 
-	_realm=$SRUN_CFG_REALM
-	if [ -z "$_realm" ]; then
-		printf '%s\n' "realm 为空：CHAP Name 会缺失 @realm，认证必然失败"
-	else
-		case "$_realm" in
-			*[!a-zA-Z0-9.-]*) printf '%s\n' "realm 含非法字符：$_realm" ;;
-		esac
-		case "$_realm" in
-			.*|*.|*..*) printf '%s\n' "realm 域名格式可疑：$_realm" ;;
-		esac
-	fi
-
-	_off=$SRUN_CFG_OFFSET_RAW
-	if ! srun_is_num "$_off"; then
-		printf '%s\n' "counter_offset 不是整数（$_off），运行期会回落为 $SRUN_DEF_OFFSET"
-	else
-		case "$_off" in
-			0?*) printf '%s\n' "counter_offset 有前导零（$_off）：ash 算术会按八进制解析，请改成 $(srun_strip_zero "$_off")" ;;
-		esac
-		_norm=$(srun_strip_zero "$_off")
-		if [ "$_norm" -gt 961176 ] 2>/dev/null; then
-			printf '%s\n' "counter_offset 过大（$_off）：counter 会超过 5 位十六进制，Name 长度不再等于 43"
+	if [ "$SRUN_CFG_MODE" = legacy ]; then
+		printf '%s\n' "检测到旧 token/offset 配置：当前仍走旧 wrapper，尚未确认迁移；新账号模型未启用"
+	elif [ "$SRUN_CFG_MODE" = account ]; then
+		if srun_auth_describe; then
+			:
+		else
+			printf '%s\n' "账号/身份配置不可用：$SRUN_AUTH_REASON"
 		fi
-	fi
-
-	if [ "$SRUN_TOKEN_OK" != 1 ]; then
-		printf '%s\n' "token 不可用：$SRUN_TOKEN_REASON"
-	elif [ -n "$SRUN_TOKEN_MODE" ] && [ "$SRUN_TOKEN_MODE" != 600 ]; then
-		printf '%s\n' "token 文件权限是 $SRUN_TOKEN_MODE，应为 600（chmod 600 $SRUN_CFG_TOKEN_FILE）"
+		_m=$(srun_file_mode "$SRUN_ACCOUNT_FILE")
+		if [ -n "$_m" ] && [ "$_m" != 600 ]; then
+			printf '%s\n' "账号运行期文件权限是 $_m，应为 600（chmod 600 $SRUN_ACCOUNT_FILE）"
+		fi
+	else
+		printf '%s\n' "原始账号尚未配置：在「配置」页填写账号并选择身份（或确认迁移旧配置）"
 	fi
 
 	if [ "$SRUN_WRAPPER_INSTALLED" != 1 ]; then
@@ -618,7 +630,10 @@ srun_validate() {
 			missing) printf '%s\n' "$SRUN_PPPD 不存在：ppp 包可能未安装" ;;
 			plain) printf '%s\n' "$SRUN_PPPD 是原版 pppd，wrapper 未安装：Name 不会被改写，认证必然失败（需要一键自愈）" ;;
 			*) printf '%s\n' "$SRUN_PPPD 已被覆盖且不是本项目的 wrapper：需要一键自愈（原版仍应在 $SRUN_PPPD_REAL）" ;;
-		esac
+			esac
+	fi
+	if [ "$SRUN_CFG_MODE" = account ] && [ "$SRUN_WRAPPER_HOW" = legacy-marker ]; then
+		printf '%s\n' "当前仍安装着旧 token 模型的 wrapper：账号模型需要新版 wrapper（执行一键自愈或 apply）"
 	fi
 	if [ ! -e "$SRUN_PPPD_REAL" ]; then
 		printf '%s\n' "$SRUN_PPPD_REAL 不存在：wrapper 无法转发到真正的 pppd"
@@ -638,9 +653,6 @@ srun_validate() {
 		printf '%s\n' "UCI autodial=0 但 $SRUN_MANUAL_FILE 不存在：init 脚本仍会自动拨号（需要 apply）"
 	fi
 
-	if [ "$SRUN_CFG_TOKEN_FILE" != "$SRUN_DEF_TOKEN_FILE" ]; then
-		printf '%s\n' "token_file=$SRUN_CFG_TOKEN_FILE 与 wrapper 固定读取的 $SRUN_DEF_TOKEN_FILE 不同：当前 wrapper 不读自定义路径"
-	fi
 	if [ "$SRUN_CFG_LOG_FILE" != "$SRUN_DEF_LOG_FILE" ]; then
 		printf '%s\n' "log_file=$SRUN_CFG_LOG_FILE 与 wrapper 固定写入的 $SRUN_DEF_LOG_FILE 不同：当前 wrapper 不认这个选项"
 	fi
@@ -652,16 +664,28 @@ srun_validate() {
 # apply 差异：UCI 期望值 vs 运行期文件（apply.sh 让两者一致）
 # =============================================================================
 srun_apply_reasons() {
-	local _rt _ro
+	local _rt _ra _ri
 	[ "$SRUN_CFG_UCI" = 1 ] || return 0
+	# legacy_pending 是有意保持旧路径，不能提示成“需要 apply”去切新 wrapper。
+	[ "$SRUN_CFG_MODE" = legacy ] && return 0
+
+	if [ "$SRUN_CFG_MODE" = account ]; then
+		_ra=$(cat "$SRUN_ACCOUNT_FILE" 2>/dev/null)
+		if [ "$_ra" != "$SRUN_CFG_ACCOUNT" ]; then
+			printf '%s\n' "运行期 $SRUN_ACCOUNT_FILE 与 UCI account 不一致（内容不显示）"
+		fi
+		_ri=$(srun_runtime_get "$SRUN_IDENTITY_FILE")
+		if [ "$_ri" != "$SRUN_CFG_IDENTITY" ]; then
+			printf '%s\n' "运行期 $SRUN_IDENTITY_FILE=${_ri:-<不存在>} 与 UCI identity=$SRUN_CFG_IDENTITY 不一致"
+		fi
+		[ -e "$SRUN_ACCOUNT_MODE_MARKER" ] || printf '%s\n' "缺少账号模型标记 $SRUN_ACCOUNT_MODE_MARKER（需要 apply）"
+	elif [ -e "$SRUN_ACCOUNT_FILE" ] || [ -e "$SRUN_IDENTITY_FILE" ]; then
+		printf '%s\n' "UCI 没有账号但仍有运行期账号文件；需要 apply 清理旧快照"
+	fi
 
 	_rt=$(srun_runtime_get "$SRUN_REALM_FILE")
 	if [ "$_rt" != "$SRUN_CFG_REALM" ]; then
 		printf '%s\n' "运行期 $SRUN_REALM_FILE=${_rt:-<不存在>} 与 UCI realm=$SRUN_CFG_REALM 不一致"
-	fi
-	_ro=$(srun_runtime_get "$SRUN_OFFSET_FILE")
-	if [ "$_ro" != "$SRUN_CFG_OFFSET_RAW" ]; then
-		printf '%s\n' "运行期 $SRUN_OFFSET_FILE=${_ro:-<不存在>} 与 UCI counter_offset=$SRUN_CFG_OFFSET_RAW 不一致"
 	fi
 	return 0
 }

@@ -1,5 +1,7 @@
 # 抓包01.pcapng 分析报告
 
+> **历史记录 · 2026-12-18 协议解释更正**：本文是重构前对抓包/测试的原始记录，保留数据与实验过程作为历史证据。文中“16 位固定 token”“固定 411”“补零 5 位 counter / 固定 43 字节”等协议解释已被 [docs/09-windows-client-analysis-and-refactor.md](../../docs/09-windows-client-analysis-and-refactor.md) 更正：hex 是原始账号本地部分逐字节 +4 的编码，411 是该样本账号的 byte_sum，counter 是 `%x` 不补零，长度随账号/身份/时间变化。本文中的旧模板和配置建议**不得再照做**；现行实现见仓库 README/package README。
+
 > 分析对象：<code>抓包01.pcapng</code>（Windows 端一次完整有线认证）  
 > 后续更新：抓包02/03 已确认 16 位 token 固定、5 位 counter 随时间变化，详见 [02-windows-validation.md](02-windows-validation.md)。
 > 分析结论：**标准 PPPoE + CHAP-MD5 + IPCP/IPv6CP，没有发现 VLAN、802.1X、Portal 或私有 PPP 协议；唯一非标准点是 CHAP 用户名格式。** 这比预想的好：不需要自己写 PPPoE 协议栈，最多需要一个很小的 pppd 插件来处理用户名。
