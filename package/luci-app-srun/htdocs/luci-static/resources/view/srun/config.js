@@ -3,7 +3,7 @@
  * Srun 校园网认证 —— 配置页
  *
  * 保存流程（按需求刻意不自动重拨）：
- *   save()  ->  uci apply()  ->  /usr/libexec/srun/apply.sh
+ *   parse() -> 固定字段 -> /usr/libexec/srun/apply.sh --form
  *           ->  弹窗说明「需要重拨才生效」并给一个「立即重拨」按钮
  *
  * 原始账号与身份在 UCI（/etc/config/srun，0600）中维护；apply.sh 把它派生为
@@ -17,9 +17,10 @@
 'require ui';
 
 var APPLY_SH = '/usr/libexec/srun/apply.sh';
-var DIAL_SH = '/usr/libexec/srun/dial.sh';
-var HANGUP_SH = '/usr/libexec/srun/hangup.sh';
+var REDIAL_SH = '/usr/libexec/srun/redial.sh';
 var MIGRATE_SH = '/usr/libexec/srun/migrate.sh';
+
+var redialBusy = false;
 
 function el(tag, attrs, children) {
 	var node = document.createElement(tag);
@@ -162,45 +163,80 @@ function offerLegacyMigration(mig) {
 	ui.showModal(_('发现可确认迁移的旧配置'), parts);
 }
 
-/* 接口/设备名：允许字母、数字、下划线、连字符、点。
- * 不能用 LuCI 的 'uciname' —— 它只接受 [A-Za-z0-9_]，'br-lan' 会被判为非法，
- * 而 LuCI 一旦有非法字段就会拒绝保存整个表单。 */
-function ifaceName(section_id, value) {
+
+/* WAN 接口：必须存在于 /etc/config/network 且 proto=pppoe。
+ * 与后端 apply/srun_iface_check 的口径一致；防止表面可填、实际不能拨号的接口。 */
+function validWanIface(section_id, value) {
 	if (!value)
+		return _('必须填写 WAN 接口名');
+	if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/.test(value))
+		return _('接口名须以字母/数字开头，只能含字母、数字、下划线、连字符和点，最长 32 字符');
+	var enabled = this.map.srunEnabled.formvalue('main');
+	if (enabled !== '1' && !this.map.srunPassword.formvalue('main'))
 		return true;
-	if (!/^[A-Za-z0-9_.-]+$/.test(value))
-		return _('接口名只能包含字母、数字、下划线、连字符和点');
+	if (!uci.get('network', value))
+		return _('network 配置中不存在这个接口：') + value;
+	var proto = uci.get('network', value, 'proto');
+	if (proto !== 'pppoe')
+		return _('只支持 proto=pppoe 的接口；该接口 proto=') + (proto || _('空'));
 	return true;
 }
+
 
 function setDisabled(nodes, disabled) {
 	for (var i = 0; i < nodes.length; i++)
 		nodes[i].disabled = disabled;
 }
 
-/* 断开 -> 等 2 秒 -> 拨号。进度和结果都用通知给出（模态框已经关了）。 */
-function doRedial(btns) {
-	setDisabled(btns || [], true);
-	notify('info', [ _('正在断开现有会话，然后重新拨号（约 10 秒）…') ]);
+/* 重拨：后端 redial.sh 分两阶段确认。
+ * down：校验配置 + ifdown + 等旧会话真正消失；
+ * up：再次确认没有旧会话 + ifup + 等新会话/IPv4。
+ * 阶段分开是为了让页面明确显示“正在断开”→“正在连接”；逻辑仍在 redial.sh。
+ * 旧会话没消失、ifdown/ifup 失败或超时都按失败展示，不报告成功。 */
+function redialPhase(phase, wait) {
+	return fs.exec(REDIAL_SH, ['--phase', phase, '--wait', String(wait)]).then(parseResult);
+}
 
-	return fs.exec(HANGUP_SH, ['--wait', '4']).then(function() {
-		return new Promise(function(resolve) { setTimeout(resolve, 2000); });
-	}).then(function() {
-		return fs.exec(DIAL_SH, ['--wait', '5']);
-	}).then(function(res) {
-		var r = parseResult(res);
-		notify(r.ok ? 'info' : 'danger', [ _('重拨：'), (r.message || '') ]);
+function redialErrorMessage(r) {
+	if (!r) return _('重拨失败：未知错误');
+	if (r.message) return r.message;
+	if (r.code === 'TIMEOUT') return _('超时：未确认旧会话断开或新连接建立');
+	return _('重拨失败：') + (r.code || _('未知错误'));
+}
+
+function doRedial(btns) {
+	if (redialBusy)
+		return Promise.resolve();
+	redialBusy = true;
+	setDisabled(btns || [], true);
+	notify('info', [ _('正在断开旧会话（等待确认旧会话消失）…') ]);
+
+	return redialPhase('down', 4).then(function(r) {
+		if (r.ok) {
+			notify('info', [ _('正在连接新会话（等待连接确认）…') ]);
+			return redialPhase('up', 5);
+		}
+		return r;
+	}).then(function(r) {
+		if (r.ok)
+			notify('info', [ _('重拨成功：'), redialErrorMessage(r) ]);
+		else if (r.code === 'IFDOWN_FAILED' || (r.code === 'TIMEOUT' && r.timeout_phase === 'down'))
+			notify('danger', [ _('断开失败：'), redialErrorMessage(r) ]);
+		else if (r.code === 'IFUP_FAILED')
+			notify('danger', [ _('拨号失败：'), redialErrorMessage(r) ]);
+		else if (r.code === 'TIMEOUT')
+			notify('danger', [ _('等待连接超时：'), redialErrorMessage(r) ]);
+		else
+			notify('danger', [ _('重拨失败：'), redialErrorMessage(r) ]);
 	}).catch(function(err) {
 		notify('danger', [ _('重拨失败：'), (err && err.message) ? err.message : String(err) ]);
 	}).then(function() {
+		redialBusy = false;
 		setDisabled(btns || [], false);
 	});
 }
 
-/* 保存成功后的提示框：改了哪些文件、有什么警告、要不要现在重拨。
- *
- * 这里用 ui.showModal 是安全的：保存流程已经改走 uci.apply()，
- * 不再触发 LuCI 自己的「配置正在被应用」模态框（之前就是它把这个框盖掉的）。 */
+/* 保存成功后由用户决定是否重拨。 */
 function showRedialModal(r) {
 	var i, ul, parts = [];
 
@@ -240,22 +276,46 @@ function showRedialModal(r) {
 	ui.showModal(_('保存成功'), parts);
 }
 
-/* 保存 = 表单写入 rpcd 的 uci 暂存区 -> apply.sh --commit（在路由器上 commit + 下发）
- *        -> 弹「需要重拨」框
- *
- * 为什么不在浏览器里 uci apply：部分固件上该 RPC 会回 ubus code 5 (NO_DATA)，
- * 例如 "RPC call to uci/apply failed with ubus code 5: 未收到数据"。
- * 把 commit 交给 apply.sh 还有一个好处：commit 与「读配置 -> 写下发文件」
- * 在同一个进程里连续完成，不会出现读到的还是旧值。 */
+/* 只用 LuCI 表单做本地校验。浏览器不写 rpcd 的暂存目录，
+ * 后端也不接收 session id 或路径。固定字段与密码在同一次请求中提交。 */
+function bindFormFields(map, section, id) {
+	section.children.forEach(function(field) {
+		field.write = field.remove = function() {};
+		map.srunFields.push({ field: field, section: id });
+	});
+}
+
 function saveAndApply(map) {
-	return map.save().then(function() {
-		return fs.exec(APPLY_SH, ['--commit']);
+	if (map.saving) return map.saving;
+	map.checkDepends();
+	map.saving = map.parse().then(function() {
+		var env = {};
+		map.srunFields.forEach(function(entry) {
+			var value = entry.field.formvalue(entry.section);
+			var name = entry.field.option;
+			if (name === 'wan_password') {
+				if (value) env.SRUN_NEW_PASSWORD = String(value);
+			}
+			else {
+				env['SRUN_FORM_' + name.toUpperCase()] = value == null ? '' : String(value);
+			}
+		});
+		return uci.changes().then(function(changes) {
+			if ((changes.srun || []).length || (changes.network || []).length)
+				throw new Error(_('请先应用或撤销 LuCI 中待处理的 srun 和 network 改动，再刷新页面。'));
+			return fs.exec(APPLY_SH, ['--form'], env);
+		});
 	}).then(function(res) {
 		var r = parseResult(res);
 		if (!r.ok)
 			throw new Error(r.message || _('apply.sh 执行失败'));
+		var pw = map.srunPassword.getUIElement('main');
+		if (pw) pw.setValue('');
 		try {
-			showRedialModal(r);
+			if (r.active === false)
+				notify('info', [ r.message, (r.warnings || []).join(' ') ]);
+			else
+				showRedialModal(r);
 		}
 		catch (e) {
 			/* 提示框渲染失败也不能让「保存成功」变成裸 TypeError */
@@ -263,7 +323,8 @@ function saveAndApply(map) {
 		}
 	}).catch(function(err) {
 		notify('danger', [ _('保存失败：'), (err && err.message) ? err.message : String(err) ]);
-	});
+	}).then(function() { map.saving = null; });
+	return map.saving;
 }
 
 return view.extend({
@@ -274,8 +335,8 @@ return view.extend({
 	render: function(migration) {
 		var self = this;
 		var m = new form.Map('srun', _('Srun 校园网认证'),
-			_('这里改的是 /etc/config/srun（含原始账号，权限 0600）与 network.wan.password；保存时会调用 apply.sh 同步运行期文件并提交 network。' +
-			  '保存不会自动重拨，需要重拨后新参数才会对当前会话生效。'));
+			_('这里改的是 /etc/config/srun（含原始账号，权限 0600）与所选 WAN 接口的宽带密码；保存时会调用 apply.sh 校验并同步运行期文件。' +
+			  '全新安装默认停用，未填写有效账号并启用前不会接管原 pppd；保存不会自动重拨，需要重拨后新参数才会对当前会话生效。'));
 
 		/* ------------------------------------------------ 基本 */
 		var s = m.section(form.NamedSection, 'main', 'srun', _('基本'));
@@ -285,9 +346,10 @@ return view.extend({
 		var o;
 
 		o = s.option(form.Flag, 'enabled', _('启用'),
-			_('关闭后 pppd 不会改写 CHAP Name（等价于删除 /etc/srun.enabled），认证必然失败'));
-		o.default = '1';
+			_('默认关闭。启用并保存后会校验账号/WAN 接口再安装 wrapper；关闭后 wrapper 只透传原 pppd，不影响其它连接。未配置时不会接管网络。'));
+		o.default = '0';
 		o.rmempty = false;
+		m.srunEnabled = o;
 
 		o = s.option(form.Value, 'account', _('原始账号（本地部分，不含 @realm）'),
 			_('只填 @ 前原始账号；不是 token，也不填 realm。后端 codec 会从它动态派生 encoded/counter；UI 不回显状态里的账号。'));
@@ -296,28 +358,16 @@ return view.extend({
 		o.placeholder = _('例如你自己的学号/账号本地部分');
 		o.validate = validAccountLocal;
 
-		var hasWanPassword = !!uci.get('network', 'wan', 'password');
-	o = s.option(form.Value, 'wan_password', _('宽带密码（network.wan.password）'),
-		hasWanPassword ? _('密码已设置（不回显）。留空=不修改；填写后保存会更新原有 network.wan.password。') : _('尚未设置。填写后会保存到 network.wan.password；network.wan.username 必须保持为空。'));
-	o.password = true;
-	o.default = '';
-	o.rmempty = true;
-	o.placeholder = _('留空表示不修改已保存的密码');
-	o.cfgvalue = function() { return ''; };
-	o.write = function(section_id, value) {
-		var v = (value == null) ? '' : String(value);
-		if (!v)
-			return Promise.resolve();
-		try {
-			return Promise.resolve(uci.set('network', 'wan', 'password', v));
-		}
-		catch (e) {
-			return Promise.reject(e);
-		}
-	};
-	o.remove = function() { return Promise.resolve(); };
+		o = s.option(form.Value, 'wan_password', _('宽带密码（所选 WAN 接口）'),
+			_('留空保留目标接口原密码。填写后会更新当前所选 WAN 接口的密码，请确认该接口 username 为空。'));
+		o.password = true;
+		o.default = '';
+		o.rmempty = true;
+		o.placeholder = _('留空表示不修改已保存的密码');
+		o.cfgvalue = function() { return ''; };
+		m.srunPassword = o;
 
-	o = s.option(form.ListValue, 'identity', _('身份'));
+		o = s.option(form.ListValue, 'identity', _('身份'));
 		o.value('student', _('学生'));
 		o.value('teacher', _('教师'));
 		o.value('other', _('其他'));
@@ -331,64 +381,36 @@ return view.extend({
 		o.rmempty = true;
 		o.placeholder = _('留空按身份派生');
 		o.validate = validRealmOverride;
-		o.remove = function() { return Promise.resolve(); };
-		o = s.option(form.Flag, 'autodial', _('对时完成后自动拨号'),
-			_('关闭 = 手动模式（等价于存在 /etc/srun.manual），由状态页的按钮触发拨号'));
+
+		o = s.option(form.Flag, 'autodial', _('启动时自动拨号一次（不是持续重连）'),
+			_('开启 = 服务启动且对时闸门通过时调用一次 dial.sh；不影响开机后手动断开的状态。关闭 = 手动模式，由状态页按钮拨号。本版本没有常驻断线重连。'));
 		o.default = '0';
 
 		o = s.option(form.Value, 'wait_seconds', _('等待对时上限（秒）'));
 		o.default = '900';
 		o.datatype = 'range(0,3600)';
 
-		o = s.option(form.Flag, 'require_time', _('时间未就绪时禁止拨号'),
-			_('无 RTC 的板子冷启动时间不对，拨号必然 E2531；建议保持开启'));
+		o = s.option(form.Flag, 'require_time', _('时间未通过可信范围时禁止拨号'),
+			_('无 RTC 板冷启动时间不对，拨号可能 E2531；建议保持开启。检查的是完整日期/epoch 范围，不等于证明 NTP 已同步。'));
 		o.default = '1';
 
-		o = s.option(form.Value, 'wan_iface', _('WAN 接口名'), _('PPPoE 所在的 network 接口，默认 wan'));
+		o = s.option(form.Value, 'wan_iface', _('WAN 接口名'), _('必须是 /etc/config/network 中存在且 proto=pppoe 的接口。wrapper 按 pppd 的 ipparam 精确匹配（OpenWrt 21.02 ppp.sh 提供），只影响该接口；其它 PPP/PPPoE/VPN 连接原样透传。'));
 		o.default = 'wan';
-		o.validate = ifaceName;
+		o.rmempty = false;
+		o.validate = validWanIface;
 
 		/* ------------------------------------------------ 兼容项 */
-		var c = m.section(form.NamedSection, 'compat', 'compat', _('兼容项'));
+		var c = m.section(form.NamedSection, 'compat', 'compat', _('校园 DNS'));
 		c.anonymous = true;
 		c.addremove = false;
 
 		o = c.option(form.Flag, 'rebind_whitelist', _('自动维护 dnsmasq rebind_domain'),
-			_('校内域名会解析到 10.1.x，被 DNS 重绑定保护拦掉；这里负责把 realm 后缀加进白名单'));
+			_('只自动维护校园官方域 nchu.edu.cn（不信任任意 realm，不关闭重绑定保护）。关闭只删除插件自己记录并添加的条目，保留用户已有配置；无变化不重载 dnsmasq。'));
 		o.default = '1';
 
-		o = c.option(form.Flag, 'relay_enabled', _('启用 IPv4 → IPv6 中继'),
-			_('给「只有 AAAA 没有 A」的校内站点做 TCP 中继（socat）'));
-		o.default = '1';
-
-		o = c.option(form.Value, 'relay_base_ip', _('中继地址块基址'),
-			_('第 i 个域名占用 base+(i-1)；必须避开 DHCP 池'));
-		o.default = '192.168.1.53';
-		o.datatype = 'ipaddr';
-
-		o = c.option(form.Value, 'relay_iface', _('中继绑定接口'));
-		o.default = 'br-lan';
-		o.validate = ifaceName;
-
-		o = c.option(form.Value, 'relay_ports', _('中继监听端口'), _('空格分隔，默认 80 443'));
-		o.placeholder = '80 443';
-
-		o = c.option(form.Value, 'relay_resolver', _('解析 AAAA 用的 DNS'),
-			_('建议填校内 DNS，绕开本机 dnsmasq 的 address= 覆盖'));
-		o.default = '10.1.1.1';
-		o.datatype = 'ipaddr';
-
-		o = c.option(form.DynamicList, 'relay_domain', _('中继域名'),
-			_('只放「只有 AAAA、没有 A」的校内站点，一行一个'));
-		o.datatype = 'hostname';
-
-		/* ------------------------------------------------ 按钮处理器
-		 * 「保存」与「保存并应用」都走同一条「保存 + commit + apply.sh」链路：
-		 * 只保存不 commit 的话 apply.sh 读到的还是旧配置，会造成假象。
-		 *
-		 * 不同 LuCI 版本取按钮处理器的位置不一致（有的看 view.handleSave，
-		 * 有的用 form.Map 实例自己的），所以两处都挂上，避免出现「没有按钮」
-		 * 或「按钮点了没反应」。 */
+		m.srunFields = [];
+		bindFormFields(m, s, 'main');
+		bindFormFields(m, c, 'compat');
 		m.handleSave = function() { return saveAndApply(m); };
 		m.handleSaveApply = function() { return saveAndApply(m); };
 		this.map = m;

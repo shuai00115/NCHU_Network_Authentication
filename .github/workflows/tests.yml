@@ -13,6 +13,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Check LuCI form contract
+        run: node package/srun-core/test/test-luci.js
+      - name: Check packaged install script
+        run: node package/srun-core/test/test-ipk.js
       - name: Run srun-core regression suite
         env:
           WORK: ${{ runner.temp }}/srun-test

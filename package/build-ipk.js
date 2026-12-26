@@ -28,6 +28,7 @@ var OUT = path.join(__dirname, 'dist');
 var MTIME = Number(process.env.SOURCE_DATE_EPOCH || Math.floor(Date.now() / 1000));
 var FORMAT = 'tar';          // tar | ar
 var VERIFY_ONLY = false;
+var TARGET_VERSION = '0.2.1-2';
 
 for (var ai = 2; ai < process.argv.length; ai++) {
 	var a = process.argv[ai];
@@ -110,21 +111,38 @@ function arMember(name, data) {
 }
 
 // ---------------------------------------------------------------- 包定义
+// postinst：不再无视关键失败。apply --heal 在未启用/未配置时是安全 no-op，
+// 只有 enabled=1 且账号/接口有效时才可能写 wrapper；失败会明示并让 opkg 报错。
 var POSTINST_CORE = '#!/bin/sh\n' +
 	'[ -n "$IPKG_INSTROOT" ] && exit 0\n' +
-	'[ -x /etc/uci-defaults/90_srun ] && /etc/uci-defaults/90_srun\n' +
-	'[ -x /usr/libexec/srun/apply.sh ] && /usr/libexec/srun/apply.sh --heal >/dev/null 2>&1\n' +
-	'[ -x /etc/init.d/srun ] && /etc/init.d/srun enable\n' +
+	'LOG=/tmp/srun-postinst.log\n' +
+	'(\n' +
+	'  echo "srun postinst: 90_srun"\n' +
+	'  if [ ! -x /etc/uci-defaults/90_srun ]; then echo "missing 90_srun"; exit 1; fi\n' +
+	'  /etc/uci-defaults/90_srun || exit $?\n' +
+	'  echo "srun postinst: apply --heal"\n' +
+	'  if [ ! -x /usr/libexec/srun/apply.sh ]; then echo "missing apply.sh"; exit 1; fi\n' +
+	'  /usr/libexec/srun/apply.sh --heal || exit $?\n' +
+	'  echo "srun postinst: enable init script"\n' +
+	'  /etc/init.d/srun enable || exit $?\n' +
+	') >"$LOG" 2>&1\n' +
+	'rc=$?\n' +
+	'if [ "$rc" -ne 0 ]; then echo "srun postinst failed (rc=$rc):" >&2; tail -n 20 "$LOG" >&2; exit $rc; fi\n' +
 	'exit 0\n';
 
+// prerm：先验证恢复来源并原子恢复原版 pppd；恢复失败必须阻塞卸载，绝不覆盖。
+// 不是 remove（例如 upgrade）时直接放行，升级过程中不提前还回 pppd。
 var PRERM_CORE = '#!/bin/sh\n' +
 	'[ -n "$IPKG_INSTROOT" ] && exit 0\n' +
 	'[ "$1" = "remove" ] || exit 0\n' +
-	'/etc/init.d/srun stop 2>/dev/null\n' +
-	'/etc/init.d/srun disable 2>/dev/null\n' +
-	'if [ -f /usr/sbin/pppd.real ] && grep -q "Route A: pppd wrapper" /usr/sbin/pppd 2>/dev/null; then\n' +
-	'    cp -f /usr/sbin/pppd.real /usr/sbin/pppd && chmod 755 /usr/sbin/pppd\n' +
+	'if [ ! -x /usr/libexec/srun/uninstall.sh ]; then\n' +
+	'  echo "srun prerm: missing uninstall.sh; refuse unsafe removal" >&2; exit 1\n' +
 	'fi\n' +
+	'/usr/libexec/srun/uninstall.sh --restore-pppd >/tmp/srun-prerm.log 2>&1\n' +
+	'rc=$?\n' +
+	'if [ "$rc" -ne 0 ]; then echo "srun prerm: safe pppd restore failed (rc=$rc):" >&2; tail -n 20 /tmp/srun-prerm.log >&2; exit $rc; fi\n' +
+	'/etc/init.d/srun stop 2>/dev/null || true\n' +
+	'/etc/init.d/srun disable 2>/dev/null || true\n' +
 	'exit 0\n';
 
 var POSTINST_LUCI = '#!/bin/sh\n' +
@@ -136,13 +154,13 @@ var POSTINST_LUCI = '#!/bin/sh\n' +
 var PACKAGES = [
 	{
 		name: 'srun-core',
-		version: '0.2.0-1',
+		version: TARGET_VERSION,
 		section: 'net',
 		depends: 'ppp, ppp-mod-pppoe',
 		desc: 'Srun (NCHU) campus network PPPoE authentication core',
 		longdesc: [
 			'Backend: shared account codec, pppd wrapper, explicit legacy migration,',
-			'time gate, dial control, IPv4->IPv6 relay and structured diagnostics.'
+			'time gate, dial control, campus DNS support and structured diagnostics.'
 		],
 		conffiles: ['/etc/config/srun'],
 		postinst: POSTINST_CORE,
@@ -155,7 +173,7 @@ var PACKAGES = [
 	},
 	{
 		name: 'luci-app-srun',
-		version: '0.2.0-1',
+		version: TARGET_VERSION,
 		section: 'luci',
 		depends: 'luci-base, srun-core',
 		desc: 'LuCI app for Srun (NCHU) campus network authentication',
@@ -356,7 +374,7 @@ console.log('容器格式: ' + FORMAT + '   输出: ' + OUT);
 PACKAGES.forEach(function (pkg) {
 	var files = collect(pkg);
 	if (pkg.name === 'srun-core') {
-		var required = ['/usr/libexec/srun/codec.sh', '/usr/libexec/srun/migrate.sh', '/usr/share/srun/pppd-wrapper.sh', '/etc/uci-defaults/90_srun'];
+		var required = ['/usr/libexec/srun/codec.sh', '/usr/libexec/srun/migrate.sh', '/usr/libexec/srun/redial.sh', '/usr/libexec/srun/uninstall.sh', '/usr/share/srun/pppd-wrapper.sh', '/etc/uci-defaults/90_srun'];
 		required.forEach(function (dst) {
 			if (!files.some(function (f) { return f.dst === dst; })) throw new Error('srun-core 缺少必需文件: ' + dst);
 		});

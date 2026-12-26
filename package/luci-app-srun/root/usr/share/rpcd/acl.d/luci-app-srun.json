@@ -1,57 +1,58 @@
 {
-	"luci-app-srun": {
-		"description": "Grant access to Srun campus authentication status, configuration and backend scripts",
-		"read": {
-			"ubus": {
-				"file": [
-					"exec",
-					"read",
-					"stat",
-					"list"
-				],
-				"network.interface.wan": [
-					"status"
-				]
-			},
-			"uci": [
-				"srun",
-				"network"
-			],
-			"file": {
-				"/usr/libexec/srun/*": [
-					"exec"
-				],
-				"/etc/config/srun": [
-					"read"
-				],
-				"/tmp/srun-pppd.log": [
-					"read"
-				]
-			}
-		},
-		"write": {
-			"ubus": {
-				"file": [
-					"exec",
-					"write"
-				],
-				"network.interface.wan": [
-					"up",
-					"down"
-				]
-			},
-			"uci": [
-				"srun",
-				"network"
-			],
-			"file": {
-				"/usr/libexec/srun/*": [
-					"exec"
-				],
-				"/etc/config/srun": [
-					"write"
-				]
-			}
-		}
-	}
+  "luci-app-srun": {
+    "description": "Srun campus authentication: read-only status/diagnostics and explicitly scoped write actions",
+    "read": {
+      "ubus": {
+        "file": [
+          "exec"
+        ]
+      },
+      "uci": [
+        "srun",
+        "network"
+      ],
+      "file": {
+        "/usr/libexec/srun/status.sh": [
+          "exec"
+        ],
+        "/usr/libexec/srun/diag.sh": [
+          "exec"
+        ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "file": [
+          "exec"
+        ]
+      },
+      "uci": [
+        "srun",
+        "network"
+      ],
+      "file": {
+        "/usr/libexec/srun/status.sh": [
+          "exec"
+        ],
+        "/usr/libexec/srun/diag.sh": [
+          "exec"
+        ],
+        "/usr/libexec/srun/apply.sh": [
+          "exec"
+        ],
+        "/usr/libexec/srun/dial.sh": [
+          "exec"
+        ],
+        "/usr/libexec/srun/hangup.sh": [
+          "exec"
+        ],
+        "/usr/libexec/srun/redial.sh": [
+          "exec"
+        ],
+        "/usr/libexec/srun/migrate.sh": [
+          "exec"
+        ]
+      }
+    }
+  }
 }

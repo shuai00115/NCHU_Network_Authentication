@@ -1,6 +1,8 @@
 # NCHU Srun 校园网 OpenWrt 认证项目 —— 完整项目手册
 
-> 更新：2026-12-18（account 模型重构后）。新读者先看 [README.md](../README.md)、[package/README.md](../package/README.md) 与权威依据 [docs/09-windows-client-analysis-and-refactor.md](09-windows-client-analysis-and-refactor.md)。
+> v0.2.1-2 已移除官网中继，升级前请看[官网直连与旧规则清理](15-v0.2.1-2-direct-dns.md)。
+
+> 更新：2026-12-25（v0.2.1 稳定性修复；初版见 [首轮交付](12-v0.2.1-stability-fixes.md)，当前进度见 [修复验收](14-v0.2.1-repair-plan.md)）。原 2026-12-18 重构记录保留。新读者先看 [README.md](../README.md)、[package/README.md](../package/README.md) 与权威依据 [docs/09-windows-client-analysis-and-refactor.md](09-windows-client-analysis-and-refactor.md)。
 >
 > **历史说明**：本手册重构前的“16 位固定 token / 411 / 43 字节 / /etc/srun.offset”段落是旧模型的过时结论；旧版本可在 Git 历史中查看，不再作为实现依据。2026-12-18 前的阶段 1 真机记录仍有效，但只证明了旧模型/旧交互链路；新 account 模型用户现场反馈已正常使用；低位 counter 窗口、教师/其他身份等边界仍待专门复验。
 
@@ -41,7 +43,7 @@ Name = "{S4}" + counter + 真实 CRLF + encoded + "@" + realm
 ```text
 LuCI 三页（客户端 JS） ──fs.exec──► /usr/libexec/srun/*.sh
                                     ├ codec.sh（唯一编码）
-                                    ├ apply/status/diag/dial/hangup/relay
+                                    ├ apply/status/diag/dial/hangup/redial
                                     └ migrate.sh（--check/--confirm/--rollback）
 UCI /etc/config/srun（唯一人工源，0600）
   ──apply.sh──► /etc/srun.account(0600) / .identity / .realm / enabled / manual
@@ -64,6 +66,7 @@ config srun 'main'
 
 - 不再有现行语义的 `token_file`、`counter_offset`、`verify_name_length`、旧 `realm`。
 - `network.wan.username` 必须为空；`network.wan.password` 继续保存在 UCI，并可在同一个 LuCI 配置页的「宽带密码」栏更新（留空不修改、不回显旧值；保存同时提交 network）。
+- v0.2.1 新增 /etc/srun.wan-iface、/etc/srun.log-file、/etc/srun/rebind-managed；自定义 WAN 仅支持 network 中 proto=pppoe 的接口，wrapper 按 ipparam 精确匹配；
 - /etc/srun.account 与 /etc/config/srun 600；状态/诊断/日志只给长度、counter、identity、realm，不给完整账号、encoded 或完整 Name。
 - 详细字段/接口见 [package/README.md](../package/README.md) §4–§6。
 
@@ -74,10 +77,10 @@ config srun 'main'
 ## 4. 运维与已知环境事实
 
 - 路由器无 RTC：冷启动时间不准则 counter 错，`require_time=1` 先等对时；时间判定用固定 UTC+8 的完整日期/epoch 范围，不只是年份。软件范围检查不等于证明 NTP 已同步。
-- 固件升级可能覆盖 `/usr/sbin/pppd`；`apply.sh --heal`/`init.d srun heal` 保持 wrapper 与 codec 的 /etc 持久副本。若 `pppd.real` 过期：`rm -f /etc/srun/pppd.real && /etc/init.d/srun heal`（HEAL 不拨号）。
-- `www.nchu.edu.cn` 只有 AAAA 的专项分析/中继（docs/04）仍属独立功能；不在本轮 scope，不自动应用。`relay.sh apply` 需手动执行，保存配置不会自动下发。
+- 固件升级可能覆盖 `/usr/sbin/pppd`；`apply.sh --heal`/`init.d srun heal` 保持 wrapper 与 codec 的 /etc 持久副本。若 `pppd.real` 过期：**不要手工删除**；直接 `/etc/init.d/srun heal`（v0.2.1 会验证并归档为 `/usr/sbin/pppd.real.prev` 后重备；不可靠则拒绝）。路径是 `/usr/sbin/pppd.real` 不是 /etc。HEAL 不拨号。
+- 宿舍网实测 `www.nchu.edu.cn` 有可用的校园网 IPv4 地址。保留校园 DNS 例外，移除官网中继。
 - 校内域名解析到 10.1.x 时仍需 dnsmasq rebind 白名单。
-- 已知“中继 80 与 uhttpd 冲突”、ipk tar.gz 容器、LuCI/Windows 踩坑等见 [docs/06-pitfalls.md](06-pitfalls.md)、[docs/07](07-stage1-luci-app-delivery.md)。
+- 已知ipk tar.gz 容器、LuCI/Windows 踩坑等见 [docs/06-pitfalls.md](06-pitfalls.md)、[docs/07](07-stage1-luci-app-delivery.md)。
 - 不实现 IPoE/Portal v2 或客户端未调用的 UDP 心跳；C pppd 插件未实施，计划已更正见 [C-PPPD-PLUGIN-PLAN.md](C-PPPD-PLUGIN-PLAN.md)，旧提示词已撤回。
 
 ## 5. 文件与文档地图
@@ -93,7 +96,7 @@ config srun 'main'
 
 ## 6. 当前验证状态
 
-**本轮离线实测（Windows BusyBox）**：主套件 39 场景/272 断言，codec 61、wrapper 39、migrate 94，合计 466 断言通过。未做真实拨号、未改 WAN/firewall/dnsmasq、未写路由器、未访问真实认证接口。
+**v0.2.0 历史离线实测**：主套件 39 场景/272 断言，codec 61、wrapper 39、migrate 94，合计 466 断言通过。**v0.2.1 离线测试见 [测试说明](../package/srun-core/test/README.md)。**未做真实拨号、未改 WAN/firewall/dnsmasq、未写路由器、未访问真实认证接口。
 
 **已验证（现场反馈）**：新包装入、LuCI 配置、原账号迁移切换与常规时段拨号正常。**尚未验证**：01:01:25～18:05:24 的低位 counter（无补零/42 字节）窗口、教师/其他身份服务端接受度、正式回滚演练、冷启动/对时与固件升级后自愈等边界。旧阶段1真机成功只属于旧 token/offset 模型，不能替代这些验证。
 

@@ -32,6 +32,12 @@ for _a in "$@"; do
 done
 
 srun_cfg_load
+DIAG_IFACE_OK=0
+srun_iface_check "$SRUN_CFG_WAN_IFACE" && DIAG_IFACE_OK=1
+DIAG_IFACE_CODE=$SRUN_IFACE_CHECK_CODE
+DIAG_IFACE_MSG=$SRUN_IFACE_CHECK_MSG
+DIAG_ACTIVE=0
+if [ "$SRUN_CFG_ACTIVE" = 1 ] && [ "$DIAG_IFACE_OK" = 1 ]; then DIAG_ACTIVE=1; fi
 srun_time_sample
 
 CHECKS=""
@@ -68,40 +74,42 @@ chk() { # chk <id> <title> <ok|warn|fail> <detail> <advice>
 	esac
 }
 
-FIRST_DOMAIN=$(srun_uci_list compat relay_domain | grep . | head -n 1)
-RESOLVER=$(srun_compat_get relay_resolver 10.1.1.1)
-
 # ---------------------------------------------------------------- 1. wrapper
+# 未配置/停用不是“程序损坏”：此时不应把原版 pppd 判为失败。
 srun_wrapper_state
-if [ "$SRUN_WRAPPER_INSTALLED" = 1 ] && [ "$SRUN_CFG_MODE" = account ] && [ "$SRUN_WRAPPER_HOW" = legacy-marker ]; then
+if [ "$SRUN_CFG_MODE" = legacy ]; then
+	if [ "$SRUN_WRAPPER_INSTALLED" = 1 ]; then
+		chk wrapper "pppd wrapper" ok "$SRUN_PPPD 旧模型 wrapper 在位（$SRUN_WRAPPER_HOW）" ""
+	else
+		chk wrapper "pppd wrapper" fail "$SRUN_PPPD 旧模型 wrapper 不在位（$SRUN_WRAPPER_HOW）" \
+			"执行 /usr/libexec/srun/apply.sh --heal 尝试恢复旧 wrapper；确认迁移仍由用户显式操作"
+	fi
+elif [ "$DIAG_ACTIVE" != 1 ]; then
+	if [ "$SRUN_CFG_ENABLED" = 1 ]; then
+		chk wrapper "pppd wrapper" warn "已启用但配置不完整，尚未接管 pppd（$SRUN_WRAPPER_HOW；安全透传原版）" \
+			"补全账号/身份并确认 WAN 接口后保存配置"
+	else
+		chk wrapper "pppd wrapper" ok "未启用/未配置：pppd 不被接管（当前 $SRUN_WRAPPER_HOW，原版拨号不受影响）" ""
+	fi
+elif [ "$SRUN_WRAPPER_INSTALLED" = 1 ] && [ "$SRUN_WRAPPER_HOW" = legacy-marker ]; then
 	chk wrapper "pppd wrapper" fail "$SRUN_PPPD 仍是旧 token 模型的 wrapper，不会使用共享 codec" \
 		"执行 /usr/libexec/srun/apply.sh --heal 或保存一次配置，切换到新版 wrapper"
 elif [ "$SRUN_WRAPPER_INSTALLED" = 1 ]; then
 	chk wrapper "pppd wrapper" ok "$SRUN_PPPD 在位（$SRUN_WRAPPER_HOW）" ""
 else
-	chk wrapper "pppd wrapper" fail "$SRUN_PPPD 不是本项目的 wrapper（$SRUN_WRAPPER_HOW）" \
-		"在「状态」页点「一键自愈」，或执行 /usr/libexec/srun/apply.sh --heal"
+	chk wrapper "pppd wrapper" fail "$SRUN_PPPD 不是本项目的新版 wrapper（$SRUN_WRAPPER_HOW）" \
+		"在「状态」页点「一键自愈」；自愈会先验证原版 pppd 再改文件"
 fi
 
-# 固件升级后 /usr/sbin/pppd 会变成新版原版二进制，但 /etc/srun/pppd.real
-# 还是升级前的旧备份 —— 旧二进制可能跑不起来（依赖的库变了）。
-# wrapper 一旦转发到跑不起来的 pppd.real，表现就是「pppd 起不来」。
-if [ ! -e "$SRUN_PPPD_REAL" ]; then
-	chk pppd_real "原版 pppd" fail "$SRUN_PPPD_REAL 不存在（wrapper 无处转发）" \
-		"重新安装 ppp 包，然后执行 /usr/libexec/srun/apply.sh --heal"
+# 固件升级后 /usr/sbin/pppd 可能变为新版原版，而旧 pppd.real 已不匹配。
+# 用 srun_pppd_probe 同时检查存在、可执行、非 wrapper 且 --version 可运行。
+if [ "$DIAG_ACTIVE" != 1 ] && [ "$SRUN_WRAPPER_INSTALLED" != 1 ]; then
+	chk pppd_real "原版 pppd" ok "未接管，当前无需 pppd.real 备份" ""
+elif srun_pppd_probe "$SRUN_PPPD_REAL"; then
+	chk pppd_real "原版 pppd" ok "$SRUN_PPPD_REAL（$SRUN_PPPD_PROBE_VERSION）" ""
 else
-	if srun_have timeout; then
-		_pv=$(timeout 3 "$SRUN_PPPD_REAL" --version 2>/dev/null | head -n 1)
-	else
-		_pv=$("$SRUN_PPPD_REAL" --version 2>/dev/null | head -n 1)
-	fi
-	if [ -n "$_pv" ]; then
-		chk pppd_real "原版 pppd" ok "$SRUN_PPPD_REAL（$_pv）" ""
-	else
-		chk pppd_real "原版 pppd" warn \
-			"$SRUN_PPPD_REAL 存在但跑不起来（固件升级后可能已与新系统不匹配）" \
-			"rm -f $SRUN_PPPD_REAL && /etc/init.d/srun heal（删旧备份，重新备份当前 pppd 并装回 wrapper）"
-	fi
+	chk pppd_real "原版 pppd" fail "$SRUN_PPPD_REAL 不可用：$SRUN_PPPD_PROBE_MSG" \
+		"先确认 pppd 包与原版程序；人工检查后再 /etc/init.d/srun heal。禁止把 wrapper 当备份"
 fi
 
 # ---------------------------------------------------------------- 2. 账号配置
@@ -116,8 +124,10 @@ elif srun_auth_describe; then
 	else
 		chk account "账号配置" ok "$_d" ""
 	fi
+elif [ "$SRUN_CFG_MODE" = unconfigured ]; then
+	chk account "账号配置" warn "原始账号尚未配置（全新安装默认停用，尚未接管网络）" "在「配置」页填写原始账号（本地部分）并选择身份后启用"
 else
-	chk account "账号配置" fail "$SRUN_AUTH_REASON" "在「配置」页填写原始账号（本地部分）并选择身份"
+	chk account "账号配置" fail "$SRUN_AUTH_REASON" "查看账号/身份输入并在「配置」页重新保存"
 fi
 
 # ---------------------------------------------------------------- 3. Name 长度
@@ -130,16 +140,18 @@ elif srun_auth_describe; then
 	else
 		chk name_len "CHAP Name 长度" fail "$_len 字节与动态期望 $_exp 不符" "账号/身份输入异常；查看账号配置项"
 	fi
+elif [ "$SRUN_CFG_MODE" = unconfigured ]; then
+	chk name_len "CHAP Name 长度" warn "未配置，尚不计算动态长度" "填写账号并启用后这里会显示实际/期望长度"
 else
 	chk name_len "CHAP Name 长度" fail "无法计算：$SRUN_AUTH_REASON" "先修复账号/身份配置"
 fi
 
 # ---------------------------------------------------------------- 4. 时间
 if srun_time_ok_current; then
-	chk time "系统时间" ok "$(srun_now_ts)（UTC+8，完整日期范围检查）" ""
+	chk time "系统时间" ok "$(srun_now_ts)（UTC+8，完整日期/epoch 范围通过；不等于已确认 NTP 同步）" ""
 else
 	chk time "系统时间" fail "完整日期/epoch 未通过可信范围（year=$(srun_year)），可能还没同步" \
-		"路由器无 RTC：等 NTP 完成后重试；冷启动会先停在「等待对时」"
+		"路由器无 RTC：等时间校正后重试；require_time=1 时拨号会被拦截（范围检查不证明 NTP 已同步）"
 fi
 
 # ---------------------------------------------------------------- 5. UCI 与运行期
@@ -153,12 +165,31 @@ fi
 
 # ---------------------------------------------------------------- 6. WAN
 srun_wan_snapshot "$SRUN_CFG_WAN_IFACE"
-if [ "$SRUN_WAN_UP" = 1 ] && [ -n "$SRUN_WAN_IPV4" ]; then
-	chk wan "WAN 会话" ok "$SRUN_CFG_WAN_IFACE -> $SRUN_WAN_DEV，IPv4 $SRUN_WAN_IPV4" ""
-elif [ "$SRUN_WAN_PENDING" = 1 ]; then
-	chk wan "WAN 会话" warn "正在拨号（pending）" "等几秒；一直不成功看 logread | grep pppd"
+if [ "$DIAG_ACTIVE" != 1 ] && [ "$SRUN_CFG_ENABLED" != 1 ]; then
+	chk wan_iface "WAN 接口配置" ok "未启用，不要求 PPPoE 接口" ""
+elif [ "$DIAG_IFACE_OK" = 1 ]; then
+	chk wan_iface "WAN 接口配置" ok "$SRUN_CFG_WAN_IFACE → proto=$SRUN_IFACE_CHECK_PROTO" ""
 else
-	chk wan "WAN 会话" fail "没有 IPv4（$SRUN_CFG_WAN_IFACE）" "点「立即拨号」；失败原因看 logread | grep -E 'pppd|srun'"
+	chk wan_iface "WAN 接口配置" fail "$DIAG_IFACE_MSG" \
+		"在「配置」页选择 /etc/config/network 中实际存在的 PPPoE 接口；本插件不会接管其它接口"
+fi
+if [ "$DIAG_ACTIVE" != 1 ]; then
+	chk wan "WAN 会话" warn "当前未生效（未启用/未配置），不判定会话（$SRUN_CFG_WAN_IFACE）" \
+		"完成账号和接口配置并启用后，保存配置即可检查"
+elif [ "$SRUN_WAN_VALID" != 1 ] || [ "$SRUN_WAN_PROTO" != pppoe ]; then
+	chk wan "WAN 会话" warn "接口状态不可用或实际协议不是 PPPoE" "请检查 WAN 实际网络协议"
+elif [ "$SRUN_WAN_IPV4_OK" = 1 ] && [ "$SRUN_WAN_PPPOE_SESSION" = 1 ]; then
+	chk wan "WAN 会话" ok "$SRUN_CFG_WAN_IFACE -> $SRUN_WAN_DEV，接口 up、PPPoE 会话已建立、IPv4 $SRUN_WAN_IPV4；认证状态尚未确认" ""
+elif [ "$SRUN_WAN_PENDING" = 1 ]; then
+	chk wan "WAN 会话" warn "正在拨号（pending），尚未确认 PPPoE 会话与 IPv4" "等几秒；一直不成功看 logread | grep pppd"
+elif [ "$SRUN_WAN_IFACE_UP" = 1 ] && [ "$SRUN_WAN_PPPOE_SESSION" = 1 ]; then
+	chk wan "WAN 会话" warn "接口 up、PPPoE 会话已建立，但尚未取得 IPv4（认证状态未确认）" \
+		"看 logread | grep -E 'pppd|ipcp'；确认账号/密码并稍后重试"
+elif [ "$SRUN_WAN_IFACE_UP" = 1 ]; then
+	chk wan "WAN 会话" warn "接口 up=true，但没有 l3_device / PPPoE 会话（不能视为已认证）" \
+		"检查所选 interface proto 是否 pppoe、网络接口是否实际拨号；看 logread | grep pppd"
+else
+	chk wan "WAN 会话" fail "没有 IPv4，接口也未启动（$SRUN_CFG_WAN_IFACE）" "点「立即拨号」；失败原因看 logread | grep -E 'pppd|srun'"
 fi
 
 # ---------------------------------------------------------------- 7. DNS 重绑定
@@ -169,126 +200,44 @@ for _t in $_reb; do
 		"$_t"|*".$_t") _ok=1 ;;
 	esac
 done
-if [ "$(srun_dhcp_get rebind_protection)" = "0" ]; then
+_rebprot=$(srun_dhcp_get rebind_protection)
+[ -n "$_rebprot" ] || _rebprot=1
+_rebcand=$(srun_rebind_candidate "$SRUN_CFG_REALM" 2>/dev/null) || _rebcand=''
+if [ "$DIAG_ACTIVE" != 1 ] && [ "$SRUN_CFG_MODE" != legacy ]; then
+	chk rebind "DNS 重绑定保护" warn "当前未启用/未配置，尚未检查 DNS 白名单（protection=$_rebprot）" \
+		"启用并保存后，rebind_whitelist=1 会自动维护 nchu.edu.cn；本版本不直接信任任意 realm"
+elif [ "$_rebprot" = "0" ]; then
 	chk rebind "DNS 重绑定保护" warn "rebind_protection=0（保护已关闭）" \
-		"不建议关闭；应改为把 $SRUN_CFG_REALM 加进 rebind_domain 白名单"
+		"不建议关闭；应开启保护并让 rebind_whitelist 只维护 nchu.edu.cn"
 elif [ "$_ok" = 1 ]; then
-	chk rebind "DNS 重绑定保护" ok "realm 命中白名单（${_reb:-空}）" ""
+	chk rebind "DNS 重绑定保护" ok "realm 命中白名单（${_reb:-空}；rebind_whitelist=$SRUN_CFG_REBIND_WHITELIST）" ""
+elif [ "$SRUN_CFG_REBIND_WHITELIST" = 1 ] && [ -n "$_rebcand" ]; then
+	chk rebind "DNS 重绑定保护" fail "realm=$SRUN_CFG_REALM 不在 rebind_domain（${_reb:-空}）；自动维护尚未应用" \
+		"在「配置」页保存一次（apply 会只增删插件记录的 $_rebcand）；也可手动启用 rebind_whitelist"
+elif [ "$SRUN_CFG_REBIND_WHITELIST" = 1 ]; then
+	chk rebind "DNS 重绑定保护" warn "realm=$SRUN_CFG_REALM 不属于自动维护范围（仅 nchu.edu.cn）；未改白名单" \
+		"仅校园官方域自动维护；自定义 realm 需要人工确认并维护 whitelist"
 else
-	chk rebind "DNS 重绑定保护" fail "realm=$SRUN_CFG_REALM 不在 rebind_domain（${_reb:-空}）" \
-		"在「配置」页勾上「自动维护 dnsmasq rebind_domain」并保存"
+	chk rebind "DNS 重绑定保护" fail "realm=$SRUN_CFG_REALM 不在 rebind_domain（${_reb:-空}），且 rebind_whitelist=0" \
+		"手动配置白名单或在「配置」页开启「自动维护 dnsmasq rebind_domain」并保存"
 fi
 
-# ---------------------------------------------------------------- 8. 校内 DNS / AAAA
-if [ -n "$FIRST_DOMAIN" ]; then
-	_a6=$(srun_resolve6 "$FIRST_DOMAIN" "$RESOLVER")
-	if [ -n "$_a6" ]; then
-		chk dns6 "校内 DNS 解析 AAAA" ok "$FIRST_DOMAIN -> $_a6（$RESOLVER）" ""
-	else
-		chk dns6 "校内 DNS 解析 AAAA" warn "$RESOLVER 没给 $FIRST_DOMAIN 返回 AAAA" \
-			"确认 WAN 已连上、relay_resolver 填的是校内 DNS（默认 10.1.1.1）"
-	fi
-else
-	chk dns6 "校内 DNS 解析 AAAA" warn "没有配置中继域名，跳过" "如需 IPv6-only 校内站点，在配置页加域名"
-fi
+# ---------------------------------------------------------------- 8. 官网 DNS 覆盖
+case " $(srun_dhcp_get address) " in
+    *" /www.nchu.edu.cn/"*)
+        chk site_dns "官网 DNS" warn "www.nchu.edu.cn 仍有本地地址覆盖，未必使用校园 DNS" \
+            "请核对 dnsmasq 的 address 规则。旧版用户请参阅项目升级说明，保留校园域名白名单。" ;;
+    *) chk site_dns "官网 DNS" ok "未发现官网专用的 address 覆盖" "" ;;
+esac
 
-# ---------------------------------------------------------------- 9. NAT66
-if grep -qw nat /proc/net/ip6_tables_names 2>/dev/null; then
-	chk nat66 "IPv6 NAT" ok "ip6table_nat 可用" ""
-else
-	chk nat66 "IPv6 NAT" ok "本固件无 ip6table_nat，按设计走 socat 中继（无需 NAT66）" ""
-fi
-
-# ---------------------------------------------------------------- 10. socat
-if srun_have socat; then
-	chk socat "socat" ok "已安装" ""
-else
-	chk socat "socat" fail "未安装" "opkg update && opkg install socat"
-fi
-
-# ---------------------------------------------------------------- 11. 中继
-_relay_en=$(srun_bool01 "$(srun_compat_get relay_enabled 1)")
-_relay_iface=$(srun_compat_get relay_iface br-lan)
-_relay_base=$(srun_compat_get relay_base_ip "")
-_relay_ports=$(srun_compat_get relay_ports "80 443")
-_relay_addrs=$(srun_dhcp_get address)
-_relay_ns=$(netstat -ltn 2>/dev/null)
-_relay_i=0
-while IFS= read -r _rd; do
-	[ -n "$_rd" ] || continue
-	_relay_i=$((_relay_i + 1))
-	_rip=""
-	for _e in $_relay_addrs; do
-		_ed=${_e#/}
-		if [ "${_ed%%/*}" = "$_rd" ]; then
-			_rip=${_ed#*/}
-			break
-		fi
-	done
-	_rix=$(srun_ip_add "$_relay_base" "$((_relay_i - 1))" 2>/dev/null)
-	if [ "$_relay_en" != 1 ]; then
-		chk "relay_$_relay_i" "中继 $_rd" warn "中继未启用（relay_enabled=0）" "在配置页启用中继并保存"
-		continue
-	fi
-	if [ -z "$_rip" ]; then
-		chk "relay_$_relay_i" "中继 $_rd" fail "dnsmasq 没有它的 address 覆盖" \
-			"执行 relay.sh apply（保存配置不会自动下发中继）"
-		continue
-	fi
-	_lsn=0
-	_pt=0
-	_miss=""
-	for _p in $_relay_ports; do
-		_pt=$((_pt + 1))
-		if printf '%s\n' "$_relay_ns" | awk -v a="$_rip:$_p" '$4 == a {print "y"; exit}' | grep -q y; then
-			_lsn=$((_lsn + 1))
-		else
-			_miss="$_miss $_p"
-		fi
-	done
-	# 缺的端口是不是被别的服务占了？（典型：uhttpd 绑 0.0.0.0:80）
-	_occ=""
-	for _p in $_miss; do
-		_who=$(printf '%s\n' "$_relay_ns" | awk -v p=":$_p" -v skip="$_rip:$_p" '$4 != skip && substr($4, length($4) - length(p) + 1) == p { print $4; exit }')
-		[ -n "$_who" ] && _occ="$_occ $_p($_who)"
-	done
-	if [ "$_lsn" -eq 0 ]; then
-		chk "relay_$_relay_i" "中继 $_rd" fail "$_rd -> $_rip：没有一个端口在监听" \
-			"执行 relay.sh apply；确认 socat 已安装且域名能解析出 AAAA"
-	elif [ "$_lsn" -lt "$_pt" ]; then
-		if [ -n "$_occ" ]; then
-			chk "relay_$_relay_i" "中继 $_rd" warn \
-				"$_lsn/$_pt 端口在监听；缺$_miss 已被其它服务占用：$_occ（常见是路由器自身 uhttpd 的 80）" \
-				"访问 http://该域名会落到路由器自己的 80 端口（表现为打开 LuCI 登录页）。HTTPS 走 443 一般不受影响。修法：把 uhttpd 只绑 LAN 网关（uci set uhttpd.main.listen_http=192.168.1.1:80 后 restart uhttpd），再执行 relay.sh apply；单纯从 relay_ports 去掉 80 不能消除跳转"
-		else
-			chk "relay_$_relay_i" "中继 $_rd" warn "$_lsn/$_pt 端口在监听（缺$_miss）" \
-				"执行 relay.sh apply 看它的告警：可能是端口被占用或 socat 没起来"
-		fi
-	elif [ -z "$(srun_resolve6 "$_rd" "$RESOLVER")" ]; then
-		chk "relay_$_relay_i" "中继 $_rd" warn "$_rd -> $_rip 在监听，但 $RESOLVER 解析不到 AAAA" \
-			"检查 WAN / relay_resolver"
-	else
-		chk "relay_$_relay_i" "中继 $_rd" ok "$_rd -> $_rip（$_lsn/$_pt 端口在监听）" ""
-	fi
-done <<EOF
-$(srun_uci_list compat relay_domain)
-EOF
-if [ "$_relay_i" -eq 0 ]; then
-	if [ "$_relay_en" = 1 ]; then
-		chk relay_none "中继" warn "中继已启用但没有配置域名" "在配置页的「中继域名」里加一行一个域名"
-	else
-		chk relay_none "中继" ok "中继未启用（relay_enabled=0）" ""
-	fi
-fi
-
-# ---------------------------------------------------------------- 12. 开机服务
+# ---------------------------------------------------------------- 9. 开机服务
 if [ -e /etc/rc.d/S??srun ] || [ -e /etc/rc.d/S*srun ]; then
 	chk initd "开机自起" ok "/etc/init.d/srun 已 enable" ""
 else
 	chk initd "开机自起" warn "/etc/init.d/srun 未 enable" "/etc/init.d/srun enable"
 fi
 
-# ---------------------------------------------------------------- 13. 最近日志
+# ---------------------------------------------------------------- 10. 最近日志
 _recent=$(logread 2>/dev/null | grep -i -E 'srun|pppd' |
 		grep -i -E 'E2531|authentication failed|auth failed|login failure|timed out|timeout|no response' |
 		tail -n 1)
@@ -310,7 +259,7 @@ if [ "$BUNDLE" = 1 ]; then
 		chk bundle "诊断包" fail "找不到 collect-diag.sh" "把 router/diagnostics/collect-diag.sh 部署到 /usr/share/srun/"
 	else
 		BUNDLE_PATH="$SRUN_TMP/srun-diag-$(date +%Y%m%d-%H%M%S).txt"
-		( SITE1="$FIRST_DOMAIN" SITE2="" OUT="$BUNDLE_PATH" sh "$_cd" ) >/dev/null 2>&1
+		( SITE1="$FIRST_DOMAIN" SITE2="" WAN_IFACE="$WAN_IFACE" OUT="$BUNDLE_PATH" sh "$_cd" ) >/dev/null 2>&1
 
 		# 二次脱敏：不再依赖旧 token 变量；统一调用可识别 {S4} 跨行 Name 的 srun_redact。
 		if [ -f "$BUNDLE_PATH" ]; then

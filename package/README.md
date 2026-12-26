@@ -1,188 +1,153 @@
-# srun-core / luci-app-srun（account 模型重构版）
+# srun-core / luci-app-srun（v0.2.1-2）
 
-> 协议与重构依据：[docs/09-windows-client-analysis-and-refactor.md](../docs/09-windows-client-analysis-and-refactor.md)。
-> 真机验收历史：[docs/07-stage1-luci-app-delivery.md](../docs/07-stage1-luci-app-delivery.md)（旧 token 模型的记录；用户现场已反馈新 account 模型正常使用）。
-> 项目总览：[README.md](../README.md)。
+> 本版移除了官网 IPv6 中继，保留原生 IPv6 状态与校园 DNS 例外。旧版用户请先看[升级与旧规则清理](../docs/15-v0.2.1-2-direct-dns.md)。
 
-## 1. 当前实现一句话
+> 上一版修复与验收见 [docs/14](../docs/14-v0.2.1-repair-plan.md)。初版说明见 [docs/12-v0.2.1-stability-fixes.md](../docs/12-v0.2.1-stability-fixes.md)
+> 协议与重构依据：[docs/09-windows-client-analysis-and-refactor.md](../docs/09-windows-client-analysis-and-refactor.md)
 
-`srun-core` 把 UCI 中的**原始账号本地部分 + 身份（可选 realm 覆盖）**通过唯一的 `codec.sh` 动态派生 Srun CHAP Name；wrapper 继续只做 `exec pppd.real "$@" user "$NAME" password "$PASSWORD"`，PPPoE/CHAP-MD5 仍由原版 pppd 完成。
+## 1. 当前实现
 
-```text
-account = 原始本地部分（不含 @/#/realm）
-identity = student | teacher | other
-realm = realm_override（非空优先）或 codec 按 identity 映射
-byte_sum = account 各字节和
-encoded = account 每个字节 +4 后转两位小写 hex
-counter = printf("%x", 本地当天秒数 + byte_sum)   # 不补零、不掩码
-CHAP Name = "{S4}" + counter + 真实 CRLF + encoded + "@" + realm
-```
+`srun-core` 把 UCI 的原始账号本地部分 + 身份（可选 `realm_override`）通过唯一 `codec.sh` 动态生成 Srun CHAP Name；`pppd` wrapper 只按校园网目标接口匹配 `ipparam`，再把 `user`/`password` 追加给真正的 `/usr/sbin/pppd.real`。不重写 PPPoE/CHAP 状态机。
 
-- student → `stu.nchu.edu.cn`；teacher → `nchu.edu.cn`；other → `tmp`。
-- 时区固定为校园时区 UTC+8（POSIX `CST-8`），一次 `date` 采样供 Name、日志、状态共用。
-- 输入仅允许安全可打印 ASCII 本地账号；拒绝空白、控制字符、非 ASCII、`@`、`#`。非 ASCII 输入被明确拒绝，不支持任意 DLL 输入语法。
-- 动态长度公式：`4 + len(counter) + 2 + 2*len(account字节) + 1 + len(realm)`。例如合成向量 `20230001` 在 01:02:03 为 42 字节，18:05:44 为 43 字节；教师/其他身份长度也不同。
+- 账号编码：`{S4} + %x(当天秒数+字节和) + CRLF + hex(每字节+4) + @realm`；`codec.sh` 唯一实现。
+- 全新安装默认 `enabled=0`、`account=''`。未配置/未启用不安装/不修改 `/usr/sbin/pppd`，原 PPPoE 不受影响。
+- wrapper 只处理 `ipparam == wan_iface` 且含 rp-pppoe 插件的调用；其它调用原样透传。`wan_iface` 必须是 `/etc/config/network` 中存在的 `proto=pppoe` 接口。
+- 密码读 `network.<wan_iface>.password`；`network.<wan_iface>.username` 保持空。配置页密码留空=不修改、不回显。
 
 ## 2. 文件布局
 
 ```text
 package/
-├── README.md
-├── deploy.ps1                         # 直接把 srun-core/files 与 router 资产推上路由器
-├── build-ipk.js                       # Node.js ipk 打包器（当前发行方式）
+├── build-ipk.js                    # Node.js ipk 打包器（当前发行方式）
+├── deploy.ps1                      # 直接推文件（不混用 opkg）
 ├── srun-core/
 │   ├── Makefile
 │   ├── files/
-│   │   ├── etc/config/srun             # 新 UCI schema（0600）
-│   │   ├── etc/uci-defaults/90_srun    # 只补默认值；不自动迁旧 token
-│   │   ├── etc/init.d/srun             # 对时闸门、apply/heal、拨号
+│   │   ├── etc/config/srun         # UCI schema（0600）
+│   │   ├── etc/uci-defaults/90_srun
+│   │   ├── etc/init.d/srun
 │   │   └── usr/libexec/srun/
-│   │       ├── codec.sh                # 唯一编码器 / realm 映射 / 时间采样
-│   │       ├── migrate.sh              # --check / --confirm / --rollback
-│   │       ├── lib.sh apply.sh status.sh diag.sh dial.sh hangup.sh relay.sh
-│   └── test/                           # run.sh + codec/wrapper/migrate 子套件
+│   │       ├── codec.sh            # 唯一编码器
+│   │       ├── lib.sh apply.sh status.sh diag.sh
+│   │       ├── dial.sh hangup.sh redial.sh
+│   │       ├── migrate.sh          # --check/--confirm/--rollback
+│   │       └── uninstall.sh        # prerm 的安全 pppd 恢复
+│   └── test/                       # run.sh + 5 个子套件
 └── luci-app-srun/
     ├── htdocs/luci-static/resources/view/srun/{config,status,diag}.js
     └── root/usr/share/{luci/menu.d,rpcd/acl.d}/luci-app-srun.json
 ```
 
-`router/route-a/pppd-wrapper.sh` 和 `router/diagnostics/collect-diag.sh` 由 `build-ipk.js`/`deploy.ps1` 引用为 `/usr/share/srun/...`，不另存重复源码。
+`router/route-a/pppd-wrapper.sh` 与 `router/diagnostics/collect-diag.sh` 由 `build-ipk.js`/`deploy.ps1` 引用为 /usr/share/srun，不另存重复源码。`redial.sh` 与 `uninstall.sh` 在 srun-core files 树中，当前 IPK 已包含。
 
-## 3. 安装 / 升级
+## 3. 安装 / 升级 / 卸载
 
-### 3.1 build-ipk（推荐长期）
+### 构建与 opkg
 
 ```powershell
 node package/build-ipk.js
-scp -O package/dist/*.ipk root@192.168.1.1:/tmp/
-ssh root@192.168.1.1 'opkg install /tmp/srun-core_*.ipk /tmp/luci-app-srun_*.ipk'
+# package/dist/srun-core_0.2.1-2_all.ipk
+# package/dist/luci-app-srun_0.2.1-2_all.ipk
+scp -O package/dist/srun-core_0.2.1-2_all.ipk package/dist/luci-app-srun_0.2.1-2_all.ipk root@192.168.1.1:/tmp/
+ssh root@192.168.1.1 'opkg install /tmp/srun-core_0.2.1-2_all.ipk /tmp/luci-app-srun_0.2.1-2_all.ipk'
 ```
 
-当前版本 0.2.0-1。`srun-core` 会包含 codec/migrate；`/etc/config/srun` 的 tar 权限是 0600，没有旧的 token ACL 写权限。
-`postinst` 会执行 `90_srun` 与受保护的 `apply.sh --heal`——如果是未确认迁移的旧现场，`apply` 只报告 legacy_pending，不覆盖旧 wrapper。
+- 这是 tar.gz 容器的 OpenWrt IPK（21.02 opkg 需要）；`debian-binary` + `control.tar.gz` + `data.tar.gz`。
+- `srun-core` 的 `conffiles` 是 `/etc/config/srun`（0600）；`luci-app-srun` 无 conffiles。
+- postinst 运行 `90_srun` + `apply.sh --heal` + `/etc/init.d/srun enable`，并检查关键返回码。全新或停用时不更换原版程序，不添加 DNS 条目。
+- **从 0.2.0 升级**：`90_srun` 只补缺失字段，已有 `enabled`/`account`/`identity` 保留；仅在缺少开关值时初始化。纯旧脚本首次安装会继承旧启用标记。升级不调用 ifup/ifdown、不重启 WAN。`legacy_pending` 不自动迁移。
+- 固件升级后：不要删除 `/usr/sbin/pppd.real`；直接 `/etc/init.d/srun heal`。新原版会经 `--version` 确认；旧备份（若也有效）归档为 `/usr/sbin/pppd.real.prev`，然后重新备份新版原版；无法可靠确认时拒绝覆盖并返回错误。原版备份路径是 **`/usr/sbin/pppd.real`**。
+- prerm 只在 `opkg remove` 时执行 `uninstall.sh --restore-pppd`：仅当当前 pppd 是 wrapper 才恢复；先验证 `pppd.real` 非 wrapper、可执行且可运行。验证/恢复失败会以非零阻塞卸载，保留现场供人工检查。若 pppd 已是系统原版则不覆盖。
+- 卸载保留 `/etc/config/srun`（opkg conffile），但恢复后删除 `/etc/srun.enabled`。v0.2.1 的 prerm 不再使用无校验的 `cp`。
 
-### 3.2 deploy.ps1（直接放文件，适合开发机）
+### deploy.ps1（直接放文件）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File package\deploy.ps1 -Target root@192.168.1.1 -Part all -Check
 ```
 
-它会按整棵树推送并自动包含 `codec.sh`、`migrate.sh`；`.sh` 为 755、`/etc/config/srun` 为 600。已有配置文件默认保留（`-Force` 先备份为 .bak），部署不自动重拨、不修改 WAN。
-**不要混用 deploy.ps1 与 opkg**：文件清单会脱节。升级固件保留配置后，`/usr/sbin/pppd` 会变成新版原版 pppd、`/etc/srun/pppd.real` 可能过期；必要时执行：
-```sh
-rm -f /etc/srun/pppd.real
-/etc/init.d/srun heal
-```
+整棵树自动包含 `redial.sh`/`uninstall.sh`；.sh 755、`/etc/config/srun` 600（已存在默认保留）。不要混用 deploy 与 opkg。deploy 不自动拨号。
 
-## 4. UCI schema（`/etc/config/srun`）
+## 4. UCI schema 与运行期文件
 
-`config srun 'main'`：
+`config srun 'main'` 常用项：
 
 | 选项 | 默认 | 说明 |
 |---|---|---|
-| `enabled` | 1 | 日开关。0 时 wrapper 不改写 Name |
-| `account` | 空 | **原始账号本地部分**；不含 @/#/realm。属可识别个人信息 |
-| `identity` | `student` | `student` / `teacher` / `other` |
-| `realm_override` | 空 | 高级覆盖；空=按 identity 映射，非空优先 |
-| `autodial` | 0 | 1=对时后自动拨号；0=手动 |
-| `wait_seconds` | 900 | 等对时上限（秒） |
-| `require_time` | 1 | 时间未通过可信闸门时禁止拨号 |
-| `wan_iface` | `wan` | PPPoE 所在 network 接口 |
-| `log_file` | `/tmp/srun-pppd.log` | wrapper 日志位置；当前 wrapper 固定 /tmp 默认路径（改它会告警） |
+| `enabled` | 0 | 全新默认 0；有效账号+接口才生效。0 时 wrapper 透传 |
+| `account` | 空 | 原始本地账号部分；不含 @/#/realm |
+| `identity` | student | student / teacher / other |
+| `realm_override` | 空 | 高级覆盖；空=映射 |
+| `autodial` | 0 | 1=启动时尝试拨号一次（不是持续重连） |
+| `wait_seconds` | 900 | 等时间范围窗口上限 0..3600 秒 |
+| `require_time` | 1 | 时间不通过完整日期/epoch 范围时禁止拨号；范围检查不是 NTP 证明 |
+| `wan_iface` | wan | 必须是 network 中存在的 PPPoE 接口，wrapper 按 ipparam 精确匹配 |
+| `log_file` | /tmp/srun-pppd.log | 由 `/etc/srun.log-file` 传给 wrapper |
+| `compat.rebind_whitelist` | 1 | 只自动维护 nchu.edu.cn 的 dnsmasq rebind_domain；不关 rebinding 保护 |
 
-`config compat 'compat'` 仍包含 `rebind_whitelist`、`relay_enabled`、`relay_base_ip`、`relay_iface`、`relay_ports`、`relay_resolver`、`relay_domain` 等，内容未变。
-当前默认 schema **不包含** `token_file`、`counter_offset`、`verify_name_length`、旧 `realm`。它们是旧模型字段：升级后现场里未确认迁移的原值会被保留，确认迁移后备份并删除。
+运行期文件（apply 由 UCI 派生；全部原子写入、0600 除特别标注）：
 
-### 运行期文件（apply.sh 由 UCI 派生）
+- `/etc/srun.account` / `.identity` / `.realm`：账号/身份/有效 realm。
+- **`/etc/srun.wan-iface`**：目标接口快照，wrapper 用它比较 `ipparam`。
+- **`/etc/srun.log-file`**：wrapper 元数据日志路径。
+- `/etc/srun.enabled` / `.manual`：有效启用标记 / 手动模式标记（manual 0644）。
+- `/etc/srun/.account-mode`：账号模型标记。
+- `/etc/srun/pppd-wrapper.sh`、`/etc/srun/codec.sh`（755）自愈持久副本。
+- **`/etc/srun/rebind-managed`**：插件添加的 rebind_domain 条目清单（0600），关闭时只清这些。
+- `/usr/sbin/pppd.real`（原版备份，755）；`/usr/sbin/pppd.real.prev`（升级归档）。
 
-| 文件 | 权限 | 说明 |
-|---|---|---|
-| `/etc/config/srun` | 0600 | 唯一人工配置源，**含原始账号** |
-| `/etc/srun.account` | 0600 | UCI account 的快照；不属于输出字段 |
-| `/etc/srun.identity` | 0600 | 身份 |
-| `/etc/srun.realm` | 0600 | 已解析的有效 realm（含 override） |
-| `/etc/srun.enabled` / `manual` | 标记 | 与旧版本相同的 presence 标记 |
-| `/etc/srun/.account-mode` | 标记 | 迁移完成/新模型启用后的持久标记，防止旧文件残留被误判为待迁移 |
-| `/etc/srun/pppd-wrapper.sh`、`codec.sh` | 755 | /etc 持久副本，用于自愈 |
+## 5. 旧配置迁移：显式确认，可回滚
 
-`account` 属于可识别个人信息：状态 JSON、诊断、日志、错误提示均不得输出完整账号、encoded 或完整 Name。需要脱敏时使用长度、counter、identity、realm。
+1. 升级后旧 token/offset 现场保持原状（`legacy_pending`），旧 wrapper 仍工作；
+2. `/usr/libexec/srun/migrate.sh --check` 只读；验证 16 位小写 hex、逐字节 -4 后的可打印 ASCII 与 byte_sum=old counter_offset；
+3. 用户确认后 `migrate.sh --confirm`（或 LuCI 确认按钮）：备份旧 UCI/旧文件/旧 wrapper（0700 目录）后切换；失败自动恢复；
+4. `migrate.sh --rollback [备份ID]` 恢复迁移涉及的字段、运行期文件和旧 wrapper，撤销插件新增的 DNS 条目。回滚不会覆盖整个 DHCP 文件或原版拨号程序。检测到拨号程序或备份已更新时停止。
+5. 旧 token/offset 在确认后也不删除；`--check`/普通保存/postinst 不会自动 confirm。
 
-## 5. 旧配置迁移：先保持旧路径，确认后才切换
+迁移和 apply/heal 共用 BusyBox `mkdir` 互斥锁 `/tmp/srun.lock`（带 PID 过期回收），异常退出由 trap 清理。
 
-新 wrapper **不读取**旧 token/offset，也不含 `%05x` 或 43 字节分支。因此升级时如果现场是旧模型：
-1. 新包只装辅助脚本/包文件，**不覆盖** `/usr/sbin/pppd`、`/etc/srun/pppd-wrapper.sh`、旧 token/offset；旧 wrapper 继续生效，旧拨号闸门也继续放行。
-2. `90_srun` 不自动迁旧字段（只补缺失的新默认值）；旧的 `.uci-imported` 不被当作“account 已迁移”。
-3. 显式两步迁移：
-   ```sh
-   /usr/libexec/srun/migrate.sh --check     # 只读；旧 token -> 16 位小写 hex -> 每字节 -4 -> 8 字节账号
-                                            # 验证全部是安全可打印 ASCII、byte_sum == 旧 counter_offset
-   /usr/libexec/srun/migrate.sh --confirm   # 重新校验、备份、切换；必须用户主动确认
-   /usr/libexec/srun/migrate.sh --rollback [备份ID]  # 不传 ID 用 latest；不自动拨号
-   ```
-   也可在 LuCI 配置页弹出的确认框点「确认迁移并切换」（同样调用该命令）。`--check`/普通保存/postinst/init 都不会自动确认。
-4. 重装/卸载升级后旧包 `prerm` 可能把原版 pppd 放回 `/usr/sbin/pppd`；新版 `apply.sh --heal` 会在 legacy_pending 下从 `/etc/srun/pppd-wrapper.sh` 恢复旧 wrapper（不会装新 wrapper），避免页面误报 broken。
-5. 确认前不写任何文件或备份。确认后先在 `/etc/srun/backups/<id>/`（0700）备份旧 UCI、token、offset、realm、旧 wrapper/installed pppd 等，再用 `uci set/delete` 把旧字段转换为 account/identity/realm_override 并调用 apply。失败会从备份恢复。
-5. 旧 `/etc/srun.token`、`/etc/srun.offset` **确认后也不自动删除**，仍作为回滚/核对依据；等用户在一次真机验证成功后手工清理备份。备份内仍有旧敏感资料，不要外传。
-6. 回滚恢复旧 UCI、运行期文件、旧 wrapper 源/已安装 wrapper；状态回到 `model=legacy, legacy_pending=true`。需要新模型再次拨号成功后才会达到最终验收。
-
-迁移拒绝：token 不是 16 位小写 hex、解码后含非 ASCII/空白/控制字符/分隔符、byte_sum 不等于旧 offset、offset 非十进制整数、旧 UCI 与旧运行期文件冲突等 → 返回失败且原状保留。
-
-## 6. 后端接口
+## 6. 后端接口（命令行/JSON）
 
 ```text
-/usr/libexec/srun/status.sh [--fast|--text]   # 单个 JSON / 可读文本，唯一状态来源
-/usr/libexec/srun/apply.sh [--commit|--heal]  # UCI -> 运行期文件；不重拨
+/usr/libexec/srun/status.sh [--fast|--text]
+/usr/libexec/srun/apply.sh [--commit|--heal|--form]
 /usr/libexec/srun/dial.sh [--force] [--wait N]
 /usr/libexec/srun/hangup.sh [--wait N]
-/usr/libexec/srun/relay.sh apply|status|stop
+/usr/libexec/srun/redial.sh [--wait N] [--phase all|down|up]
 /usr/libexec/srun/diag.sh [--text|--bundle]
 /usr/libexec/srun/migrate.sh --check|--confirm|--rollback [BACKUP_ID]
+/usr/libexec/srun/uninstall.sh --restore-pppd
 ```
 
-### status JSON 主要字段（0.2.0）
+JSON 向后兼容：保留 `ok`、`message`、`changed`、`warnings`、`pending`/`already` 等；新增：
 
-- 顶层：`state`、`state_text`、`state_reason`、`enabled`、`dial_mode`、`model`（`account|legacy|unconfigured`）、`apply {needed,reasons}`、`warnings[]`。
-- `config`：`source`、`mode`、`identity`、`realm`、`realm_override`、`account_configured`、`account_len`、`legacy_pending`、`autodial`、`require_time`、`wait_seconds`、`log_file`、`wan_iface`。
-- `auth`：`ok`、`reason`、`counter`、`counter_hex_len`、`name_len`（codec 实际组装出的字节数）、`expected_len`（动态公式）、`name_len_ok`、`encoded_len`、`last_attempt`、`last_counter`、`last_name_len`、`counter_delta_s`。**没有** token 相关字段，也不含完整账号/encoded。
-- `wrapper` 的 `how`：`marker`（新版 codec wrapper）、`legacy-marker`（旧 wrapper 仍在）、`identical`、`plain`、`overwritten`、`missing` 等；account 模式下 `legacy-marker` 会被判问题，legacy 模式属正常。
-- `time` 使用固定 UTC+8、单次采样；`srun_time_ok` 检查完整日期/epoch 范围（`SRUN_CODEC_MIN_YEAR`/`SRUN_CODEC_MIN_EPOCH`），不只是年份。`time.ok` 只代表范围可信，不证明已 NTP 同步。
-- 其余 `wrapper/time/wan/ipv6/compat/logs` 的中继、rebind 诊断与旧版结构保持，UI 已同步。
+- 顶层 `code`：`OK`、`CONFIG_INVALID`、`DEPENDENCY_MISSING`、`IFACE_NOT_FOUND`、`IFACE_NOT_PPPOE`、`TIME_NOT_READY`、`WRAPPER_NOT_INSTALLED`、`UCI_COMMIT_FAILED`、`SYSTEM_ERROR`、`TIMEOUT`、`IFUP_FAILED`、`IFDOWN_FAILED`、`LOCK_BUSY`、`WAIT_CONNECTION`、`OLD_SESSION_PRESENT`、`PPPD_BACKUP_INVALID` 等；
+- 顶层 `status`：`success` / `accepted` / `error`。
+- `dial.sh` 已触发但 wait 内未建立：`ok:true,status:"accepted",pending:true,code:"WAIT_CONNECTION"`（不称成功）。
+- `hangup.sh` 等待耗尽仍在线：`ok:false,status:"error",code:"TIMEOUT"`（不把请求已发送当成功）。
+- `redial.sh` 两阶段；`--phase up` 若已有会话：`OLD_SESSION_PRESENT`，不重复 ifup。
+- 命令行 --commit 继续处理默认 srun 暂存。网页专用 --form 接收固定字段，通过 uci -c 和 -t 在独立副本上使用临时包名。写回前核对原文件与默认暂存区。两种模式仅在明确提供新密码时更新所选 PPPoE 接口，密码留空保留原值。
 
-### 状态机
+status JSON 新增（0.2.1）：`state_code`、`setup_state`（unconfigured/invalid_config/configured_disabled/legacy_pending/core_broken/enabled）、`active`；`wan.interface_up/pppoe_session/ipv4_obtained/auth_confirmed(false)/iface_valid/iface_code/proto`；`time.basis`、`time.ntp_confirmed=false`；`compat.rebind_whitelist/rebind_candidate/rebind_managed`；`wrapper.real_valid/real_probe` 等。`connected` 的 state_text 是“IPv4 已获取，认证状态未确认”，不代表服务器认证通过。
 
-`connected` / `dialing` / `unauth` / `time_wait` / `unconfigured` / `disabled` / `broken`。`legacy_pending` 不会落入 `unconfigured`；它继续按旧链路判 connected/unauth/time_wait/dialing。新的 account 模式下账号/身份无效才是 `unconfigured`。
+## 7. LuCI 与 ACL
 
-### 日志
-
-wrapper 每行只记：
-```text
-2026-12-18 01:02:03 CST counter=1013 name_len=42 counter_len=4 identity=student realm=stu.nchu.edu.cn
-```
-状态只读这个元数据；脱敏函数不再依赖旧 token 变量，并按 {S4} 记录截断/续行遮盖，不输出完整账号、encoded 或 Name。
-
-## 7. LuCI
-
-- **配置页**：[原始账号（本地部分）] [宽带密码] [身份（学生/教师/其他）] [realm 覆盖（高级，可留空）]，不再有 token 输入、counter offset、强制 43 字节选项。宽带密码留空=不修改，已保存值不回显；填写后通过 LuCI `uci.set('network','wan','password',...)` 写入，`apply.sh --commit` 会同时提交 `srun` 和 `network`。页面需要 `network` UCI 的 read/write ACL（已添加）。JS 只做明显的输入形状校验；权威校验在 codec/apply。旧现场加载时只运行 `migrate.sh --check`，用户点确认才调 `--confirm`。
-- **状态页**：模型、身份/realm、账号已配置（只显示长度）、实际/动态期望 Name 长度、counter 位数、encoded 长度、最后拨号元数据；不显示完整账号或 encoded。
-- **诊断页**：账号配置（替代旧 token 检查）、动态长度、wrapper 新旧、时间、apply、WAN/rebind/中继等；`--bundle` 再调用 `srun_redact`。
-- 保存流程保持重要约束：`form.Map.save()` → `apply.sh --commit`（路由器上 commit srun + network 并下发）；保存本身不自动拨号，弹框询问才重拨。**不要**用 `ui.changes.apply()/map.apply()/uci.apply()`，也不要改 `render()` 的 `return m.render()`（详见 docs/06 的 LuCI 坑）。ACL 仍只允许 `/usr/libexec/srun/*` exec 和 srun UCI 读写；已移除 `/etc/srun.token` 写权限，不直接暴露 `/etc/srun.account`。
-- 改完前端后：`/etc/init.d/rpcd restart` 并清 `/tmp/luci-indexcache*`、`/tmp/luci-modulecache*`。
+- 配置页使用 map.parse() 本地校验，禁止默认 write/remove 写入会话暂存。一次 fs.exec 发送 --form、接口、表单字段与可选密码。存在待处理的 srun 或 network 配置时先解决冲突并刷新页面。不要将会话目录与 /tmp/.uci 混用。
+- 状态页：展示 setup_state/active、WAN 分层（接口/PPPoE/IPv4/认证未确认）、时间范围、DNS 白名单范围；重拨用 redial 两阶段并显示断开/连接/成功/断开失败/拨号失败/超时。
+- ACL 不再给只读授权 `/usr/libexec/srun/*` exec：read.file 仅 `status.sh` 与 `diag.sh`；write.file 显式列出 apply/dial/hangup/redial/migrate 与 status/diag。移除无用 `network.interface.wan` ubus 授权、`/etc/config/srun` 直接读写、`/tmp/srun-pppd.log` 直接读取、file write ubus。UCI read/write 仍为 `srun` 与 `network`（配置页需要读 network 的接口/proto/密码存在性，写仅由后端密码事务做）。
+- 改前端后：`/etc/init.d/rpcd restart`；清 `/tmp/luci-indexcache*` 等。
 
 ## 8. 安全与范围
 
-- 不要提交真实账号、旧 token、完整 CHAP Name、密码或 pcap；测试只用 docs/09 的合成账号/向量。
-- UCI 和运行期 account 文件必须 0600；备份目录 0700；更改权限靠 apply/deploy/build 的安装逻辑。
-- 不重写 PPPoE、CHAP-MD5；不实现 IPoE/Portal v2、已废弃 UDP 心跳、C pppd 插件或 IPv6 中继改造。
-- 无 RTC 对时仍是工程前提；自动化只做状态检测与闸门，不能保证离线时间正确。
-- 本轮实现由 AI 离线完成，未直接操作路由器；用户现场反馈新模型常规时段正常。无补零 counter 的低位窗口（01:01:25～18:05:24）和教师/其他 realm 的服务器接受度仍需用户本人账号另做一次安全验证。
+- 所有真实账号/密码/pcap 不得进入仓库或测试；只使用合成数据。临时文件创建用 `umask 077`，敏感运行期文件 0600，迁移/事务目录 0700（Windows chmod 模拟，见测试说明）。
+- DNS 白名单只允许 `nchu.edu.cn`，不信任任意 realm，不关闭 rebind_protection；停用和卸载只清理归属记录匹配的条目。应用时 DNS 失败会告警，卸载时清理失败应先解决冲突再重试。
+- 不改变认证编码公式/时间计算/身份映射；不新增在线账号查询、C 插件、IPoE/Portal v2、UDP 心跳。
+- **所有测试为离线 mock**；真实 Redmi AX3000/OpenWrt 21.02.7 的 v0.2.1 升级、自定义 WAN、真实重拨、DNS reload 与 ACL 仍待人工验收。
 
-## 9. 回归测试
+## 9. 离线回归
 
 ```sh
 WORK=./.tmp-test sh package/srun-core/test/run.sh
 ```
 
-本轮实际结果（Windows BusyBox 离线环境）：主套件 **39 场景 / 272 断言**；`test-codec.sh` 61、`test-wrapper.sh` 39、`test-migrate.sh` 85，**合计 466 断言通过**。
-覆盖点：黄金向量逐字节（真实 0d0a/42 字节）、18:05:44 的 4→5 位边界、00:00/跨午夜/无掩码、不同账号/长度、student/teacher/other/override、非法输入、时间注入/固定时区；wrapper 实际 argv、一次 date 采样、透传/disabled/fail-closed；旧 token 检查/确认/回滚/错误 offset/大写/长度/非法字符、legacy 现场 dial 与 90_srun 保护；原中继/rebind/apply/heal/dial/hangup/diag 场景保留。详见 [test/README.md](srun-core/test/README.md)。
-
-注：Windows BusyBox 的 argv 跨进程边界会丢失 CR；`test-wrapper.sh` 只在该平台对 argv 比较做 CR 归一，codec 的精确字节断言始终严格。Linux CI 应保持严格逐字节。
+统一入口在 Windows BusyBox 下通过 776 项断言。另有 Node.js 配置页测试，见 [测试说明](srun-core/test/README.md)。已确认真机安装成功和校园官网访问正常。Linux 权限、LuCI 完整操作流程和多接口拨号仍待专项验证。

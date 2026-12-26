@@ -4,6 +4,9 @@
 # 直接把 htdocs/ 与 root/ 两棵树拷到路由器即可（见 package/README.md）。
 include $(TOPDIR)/rules.mk
 
+PKG_VERSION:=0.2.1
+PKG_RELEASE:=2
+
 LUCI_TITLE:=LuCI app for Srun (NCHU) campus network authentication
 LUCI_DESCRIPTION:=状态 / 配置 / 诊断三个页面，后端调用 /usr/libexec/srun/*.sh
 LUCI_DEPENDS:=+luci-base +srun-core

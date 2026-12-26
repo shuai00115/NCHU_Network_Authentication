@@ -6,7 +6,7 @@
 #   WORK=./x sh run.sh        # /tmp 不可写时（例如 Windows）
 #   KEEP=1 sh run.sh          # 保留夹具目录便于翻看
 #
-# 覆盖：7 种状态 + 中继 + account 动态长度 + 脱敏 + 日志 skew + --fast + --text
+# 覆盖：7 种状态 + account 动态长度 + 脱敏 + 日志 skew + --fast + --text
 # =============================================================================
 
 TESTDIR=$(cd "$(dirname "$0")" && pwd)
@@ -74,6 +74,9 @@ new_case() { # new_case <name>
 	rm -rf "$D"
 	mkdir -p "$D/uci" "$D/etc" "$D/tmp" "$D/mock" "$D/sbin" "$D/config"
 	: > "$D/config/srun"
+	mkdir -p "$D/etc/config" "$D/mock/sys-net" "$D/uci-delta"
+	: > "$D/etc/config/network"
+	: > "$D/etc/config/dhcp"
 	TEST_NOW='2026-12-18 01:02:03'
 	TEST_EPOCH=1797526923
 	ACCOUNT_UNDER_TEST=20230001
@@ -90,11 +93,9 @@ new_case() { # new_case <name>
 	uci_set srun.main.require_time 1
 	uci_set srun.main.log_file "$D/tmp/srun-pppd.log"
 	uci_set srun.main.wan_iface wan
-	uci_set srun.compat.relay_enabled 0
-	uci_set srun.compat.relay_base_ip 192.168.1.53
-	uci_set srun.compat.relay_iface br-lan
-	uci_set srun.compat.relay_ports '80 443'
-	uci_set srun.compat.relay_resolver 10.1.1.1
+	uci_set network.wan interface
+	uci_set network.wan.proto pppoe
+	uci_set network.wan.password synthetic-password-20230001
 	uci_set dhcp.@dnsmasq[0].rebind_domain nchu.edu.cn
 	uci_set dhcp.@dnsmasq[0].rebind_protection 1
 	uci_set dhcp.@dnsmasq[0].rebind_localhost 1
@@ -104,6 +105,8 @@ new_case() { # new_case <name>
 "
 	put etc/srun.identity student
 	put etc/srun.realm stu.nchu.edu.cn
+	put etc/srun.wan-iface wan
+	put etc/srun.log-file "$D/tmp/srun-pppd.log"
 	put etc/srun/.account-mode ''
 	put etc/srun.enabled ''
 	put etc/srun.manual ''
@@ -111,13 +114,16 @@ new_case() { # new_case <name>
 	cp "$WRAPPER" "$D/etc/srun/pppd-wrapper.sh"
 	cp "$D/etc/srun/pppd-wrapper.sh" "$D/sbin/pppd"
 	chmod 755 "$D/sbin/pppd" 2>/dev/null
-	put sbin/pppd.real binary
+	put sbin/pppd.real '#!/bin/sh
+echo pppd version 2.4.8-stub
+'
+	chmod 755 "$D/sbin/pppd.real" || exit 1
 	put mock/ntpd ''
 }
 
 wan_up() {
 	put mock/ifstatus.json '{
-	"up": true,
+	"proto":"pppoe", "up": true,
 	"pending": false,
 	"l3_device": "pppoe-wan",
 	"uptime": 914,
@@ -134,7 +140,7 @@ wan_up() {
 
 wan_down() {
 	put mock/ifstatus.json '{
-	"up": false,
+	"proto":"pppoe", "up": false,
 	"pending": false,
 	"l3_device": "pppoe-wan"
 }'
@@ -172,7 +178,8 @@ export_env() {
 	SRUN_PPPD=$D/sbin/pppd
 	SRUN_PPPD_REAL=$D/sbin/pppd.real
 	SRUN_PPPD_PLUGIN_DIR=$D/plugin
-	SRUN_RELAY_STATE=$D/relay-state
+	SRUN_UCI_DELTA_DIR=$D/uci-delta
+	SRUN_DNSMASQ_INIT=$D/no-dnsmasq-init
 	M_SC_DIR=$D
 	if [ -f "$D/mock/badtime" ]; then
 		SRUN_CODEC_TEST_NOW='1970-01-01 00:00:00'
@@ -182,7 +189,7 @@ export_env() {
 		SRUN_CODEC_TEST_EPOCH=$TEST_EPOCH
 	fi
 	export SRUN_WRAPPER_SRC_PKG
-	export SRUN_LIB SRUN_CODEC SRUN_ETC SRUN_UCI_FILE SRUN_TMP SRUN_PPPD SRUN_PPPD_REAL SRUN_PPPD_PLUGIN_DIR SRUN_RELAY_STATE M_SC_DIR
+	export SRUN_LIB SRUN_CODEC SRUN_ETC SRUN_UCI_FILE SRUN_TMP SRUN_PPPD SRUN_PPPD_REAL SRUN_PPPD_PLUGIN_DIR M_SC_DIR SRUN_UCI_DELTA_DIR SRUN_DNSMASQ_INIT
 	export SRUN_CODEC_TEST_NOW SRUN_CODEC_TEST_EPOCH
 }
 
@@ -339,36 +346,17 @@ if capture --fast; then
 	check 'state=dialing'  has '"state": "dialing"'
 fi
 
-# 8) 中继：已应用且两个端口都在监听 + 日志脱敏
-new_case relay
+# 8) 日志脱敏及旧配置兼容
+new_case redaction
 wan_up
 pppd_log
 uci_set srun.compat.relay_enabled 1
-uci_set srun.compat.relay_domain www.nchu.edu.cn
-uci_set dhcp.@dnsmasq[0].address /www.nchu.edu.cn/192.168.1.53
-put mock/ip4.txt "2: pppoe-wan: <UP> mtu 1492
-    inet 10.31.0.79 peer 10.31.0.1/32 scope global pppoe-wan
-5: br-lan: <UP> mtu 1500
-    inet 192.168.1.1/24 scope global br-lan
-    inet 192.168.1.53/32 scope global br-lan"
-put mock/netstat.txt "Active Internet connections (only servers)
-Proto Recv-Q Send-Q Local Address           Foreign Address         State
-tcp        0      0 192.168.1.53:80         0.0.0.0:*               LISTEN
-tcp        0      0 192.168.1.53:443        0.0.0.0:*               LISTEN"
-put mock/nslookup_www.nchu.edu.cn.txt "Server:		10.1.1.1
-Address:	10.1.1.1:53
-
-Name:	www.nchu.edu.cn
-Address 1: 240e:670:d00:81::1044:2"
 put mock/logread.txt 'Sat Dec  6 15:19:12 2026 daemon.debug pppd[1]: srun CHAP name={S4}1013@stu.nchu.edu.cn sent'
 if capture; then
 	json_ok
-	# relay[] 是紧凑输出（"key":value），其它顶层字段才是 "key": value
-	check 'relay ip 命中'        has '"ip":"192.168.1.53"'
-	check 'relay 监听 2/2'       has '"listeners":2'
-	check 'relay listening=true' has '"listening":true'
-	check 'relay 目标 AAAA'      has '240e:670:d00:81::1044:2'
-	check '中继 IP 在位'         has '"ip_present":true'
+	check '旧设置不暴露中继状态' hasnt '"relay'
+	check '保留 DNS 白名单状态' has '"rebind_whitelist"'
+	check '不再检查 socat' hasnt 'socat'
 	check '日志脱敏 CHAP Name'   has '{S4}<redacted>'
 	check '日志不含 encoded'     hasnt '3634363734343435'
 fi
@@ -610,7 +598,7 @@ fi
 new_case dial_ok
 wan_down
 put mock/ifstatus-up.json '{
-	"up": true,
+	"proto":"pppoe", "up": true,
 	"pending": false,
 	"l3_device": "pppoe-wan"
 }'
@@ -666,7 +654,7 @@ if capture_action apply.sh --commit; then
 	check_file "$D/etc/srun.identity" 'teacher'
 	check_file "$D/etc/srun.realm" 'nchu.edu.cn'
 	check 'commit srun called' grep -qx srun "$D/mock/uci.commit.calls"
-	check 'commit network called' grep -qx network "$D/mock/uci.commit.calls"
+	check '没有密码时不提交 network' test "$(grep -cx network "$D/mock/uci.commit.calls" 2>/dev/null || true)" -eq 0
 fi
 
 # 18c) commit 失败必须报错、且不写运行期文件
@@ -684,7 +672,7 @@ fi
 new_case hangup_ok
 wan_up
 put mock/ifstatus-down.json '{
-	"up": false,
+	"proto":"pppoe", "up": false,
 	"pending": false,
 	"l3_device": "pppoe-wan"
 }'
@@ -702,70 +690,6 @@ if capture_action hangup.sh; then
 	check '提示无会话'           has '当前没有活动会话'
 fi
 
-# ---------------------------------------------- relay.sh / diag.sh
-# 23) relay：两个域名都下发（.53/.54，各 2 个端口）
-new_case relay_apply
-wan_down
-uci_set srun.compat.relay_enabled 1
-uci_set srun.compat.relay_domain 'www.nchu.edu.cn jwc.nchu.edu.cn'
-uci_set srun.compat.relay_base_ip 192.168.1.53
-uci_set srun.compat.relay_iface br-lan
-uci_set srun.compat.relay_ports '80 443'
-put mock/nslookup_www.nchu.edu.cn.txt 'Address 1: 240e:670:d00:81::1044:2'
-put mock/nslookup_jwc.nchu.edu.cn.txt 'Address 1: 240e:670:d00:82::1044:3'
-if capture_action relay.sh; then
-	action_json_ok
-	check 'ok=true'              has '"ok":true'
-	check '第一个域名'           has '"domain":"www.nchu.edu.cn"'
-	check '第二个域名'           has '"domain":"jwc.nchu.edu.cn"'
-	check '第二个用 .54'         has '"ip":"192.168.1.54"'
-	check 'dnsmasq 覆盖 www'     grep -q 'www.nchu.edu.cn/192.168.1.53' "$D/uci/dhcp__dnsmasq_0__address"
-	check 'dnsmasq 覆盖 jwc'     grep -q 'jwc.nchu.edu.cn/192.168.1.54' "$D/uci/dhcp__dnsmasq_0__address"
-	check 'socat 起了 4 个'      test "$(wc -l < "$D/mock/socat.calls")" -eq 4
-	check '别名 IP 已加'         grep -q '192.168.1.53/32' "$D/mock/aliases.txt"
-	check 'socat 指向 AAAA'      grep -q 'TCP6:\[240e:670:d00:81::1044:2\]:80' "$D/mock/socat.calls"
-
-	# 24) relay stop：清理干净
-	if capture_action relay.sh stop; then
-		check 'stop ok=true'          has '"ok":true'
-		check 'dnsmasq 覆盖已清空'    test -z "$(tr -d ' \n' < "$D/uci/dhcp__dnsmasq_0__address")"
-		check '别名 IP 已删'          test ! -s "$D/mock/aliases.txt"
-	fi
-fi
-
-# 25) relay：没解析到 AAAA 的域名要跳过并告警
-new_case relay_skip
-wan_down
-uci_set srun.compat.relay_enabled 1
-uci_set srun.compat.relay_domain 'www.nchu.edu.cn dead.example.cn'
-put mock/nslookup_www.nchu.edu.cn.txt 'Address 1: 240e:670:d00:81::1044:2'
-if capture_action relay.sh; then
-	check 'ok=true'              has '"ok":true'
-	check '跳过并告警'           has '没有返回 AAAA'
-	check '只加了一个别名'       test "$(wc -l < "$D/mock/aliases.txt")" -eq 1
-fi
-
-# 26) relay：未启用时清理并返回 ok
-new_case relay_disabled
-wan_down
-uci_set srun.compat.relay_enabled 0
-uci_set srun.compat.relay_domain 'www.nchu.edu.cn'
-if capture_action relay.sh; then
-	check 'ok=true'              has '"ok":true'
-	check '提示未启用'           has '中继未启用'
-fi
-
-# 27) relay：socat 未装时要明确报错
-new_case relay_nosocat
-wan_down
-uci_set srun.compat.relay_enabled 1
-uci_set srun.compat.relay_domain 'www.nchu.edu.cn'
-put mock/no-socat ''
-if capture_action relay.sh; then
-	check 'ok=false'             has '"ok":false'
-	check '提示装 socat'         has 'socat 未安装'
-fi
-
 # 28) diag：健康状态下没有 fail
 new_case diag_ok
 wan_up
@@ -776,7 +700,9 @@ if capture_action diag.sh; then
 	check '含 wrapper 检查项'    has '"id":"wrapper"'
 	check '含 account 检查项'    has '"id":"account"'
 	check '含 name_len 检查项'   has '"id":"name_len"'
-	check '含 relay 检查项'      has '"id":"relay_'
+	check '含官网 DNS 检查' has '"id":"site_dns","title":"官网 DNS","status":"ok"'
+	check '无旧中继项' hasnt '"id":"relay_'
+	check '无 socat 依赖' hasnt 'socat'
 	check '有 summary'           has '"summary":'
 fi
 
@@ -786,12 +712,11 @@ wan_down
 put sbin/pppd '#!/bin/sh
 echo real pppd'
 rm -f "$D/sbin/pppd.real"
-uci_set srun.main.account ''
-rm -f "$D/etc/srun.account"
 if capture_action diag.sh; then
 	action_json_ok
 	check 'wrapper 报 fail'      has '"id":"wrapper","title":"pppd wrapper","status":"fail"'
-	check 'account 报 fail'      has '"id":"account","title":"账号配置","status":"fail"'
+	check 'account 不为 fail'    hasnt '"id":"account","title":"账号配置","status":"fail"'
+	check 'pppd_real 报 fail'     has '"id":"pppd_real","title":"原版 pppd","status":"fail"'
 	check 'wan 报 fail'          has '"id":"wan","title":"WAN 会话","status":"fail"'
 	check 'summary 有 fail'      hasnt '"fail":0'
 	check '带修复建议'           has '一键自愈'
@@ -806,61 +731,25 @@ if capture_action diag.sh --text --bundle; then
 	check 'bundle 缺文件有提示'  hasnt '"ok":true'
 fi
 
-# 31) diag：中继 443 在监听、80 被 uhttpd 占用 → warn 而不是 fail，并指出占用者
-new_case diag_relay_port80
+new_case diag_site_override
 wan_up
-uci_set srun.compat.relay_enabled 1
-uci_set srun.compat.relay_domain 'www.nchu.edu.cn'
 uci_set dhcp.@dnsmasq[0].address '/www.nchu.edu.cn/192.168.1.53'
-put mock/nslookup_www.nchu.edu.cn.txt 'Address 1: 2001:250:6c0c:81::1044:2'
-put mock/netstat.txt 'Proto Recv-Q Send-Q Local Address           Foreign Address         State
-tcp        0      0 0.0.0.0:80              0.0.0.0:*               LISTEN
-tcp        0      0 192.168.1.53:443        0.0.0.0:*               LISTEN'
 if capture_action diag.sh; then
 	action_json_ok
-	check '中继项是 warn'           has '"id":"relay_1","title":"中继 www.nchu.edu.cn","status":"warn"'
-	check '指出 80 被占用'          has '已被其它服务占用'
-	check '说明 443 不受影响'       has '443 一般不受影响'
-	check '没有 fail'               has '"fail":0'
+	check '保留旧官网覆盖时警告' has '"id":"site_dns","title":"官网 DNS","status":"warn"'
+	check '避免推荐关闭 DNS 保护' has '保留校园域名白名单'
 fi
 
-# 32) diag：两个端口都在监听 → ok（这条专门覆盖 awk 判定）
-new_case diag_relay_ok
-wan_up
-uci_set srun.compat.relay_enabled 1
-uci_set srun.compat.relay_domain 'www.nchu.edu.cn'
-uci_set dhcp.@dnsmasq[0].address '/www.nchu.edu.cn/192.168.1.53'
-put mock/nslookup_www.nchu.edu.cn.txt 'Address 1: 2001:250:6c0c:81::1044:2'
-put mock/netstat.txt 'Proto Recv-Q Send-Q Local Address           Foreign Address         State
-tcp        0      0 192.168.1.53:80         0.0.0.0:*               LISTEN
-tcp        0      0 192.168.1.53:443        0.0.0.0:*               LISTEN'
-if capture_action diag.sh; then
-	action_json_ok
-	check '中继项是 ok'             has '"id":"relay_1","title":"中继 www.nchu.edu.cn","status":"ok"'
-	check '详情含 2/2'              has '2/2 端口在监听'
-	check '没有 fail'               has '"fail":0'
-fi
-
-# 33) diag：一个端口都没监听 → fail
-new_case diag_relay_dead
-wan_up
-uci_set srun.compat.relay_enabled 1
-uci_set srun.compat.relay_domain 'www.nchu.edu.cn'
-uci_set dhcp.@dnsmasq[0].address '/www.nchu.edu.cn/192.168.1.53'
-put mock/nslookup_www.nchu.edu.cn.txt 'Address 1: 2001:250:6c0c:81::1044:2'
-put mock/netstat.txt 'Proto Recv-Q Send-Q Local Address           Foreign Address         State
-tcp        0      0 192.168.1.53:53         0.0.0.0:*               LISTEN'
-if capture_action diag.sh; then
-	check '中继项是 fail'           has '"id":"relay_1","title":"中继 www.nchu.edu.cn","status":"fail"'
-	check '指出没有端口在监听'      has '没有一个端口在监听'
-fi
 
 # =============================================================== 子套件
 mkdir -p "$WORK/_suites"
 SUITES_FAILED=0
-for _suite in test-codec.sh test-wrapper.sh test-migrate.sh; do
-	WORK="$WORK/_suites" sh "$TESTDIR/$_suite" || SUITES_FAILED=$((SUITES_FAILED + 1))
-done
+# RUN_SUITES=0 仅跑主套件（排查/计时用）；默认统一执行全部子套件。
+if [ "${RUN_SUITES:-1}" = 1 ]; then
+	for _suite in test-codec.sh test-wrapper.sh test-migrate.sh test-v021.sh; do
+		WORK="$WORK/_suites" sh "$TESTDIR/$_suite" || SUITES_FAILED=$((SUITES_FAILED + 1))
+	done
+fi
 
 # =============================================================== 收尾
 if [ "$KEEP" != 1 ]; then

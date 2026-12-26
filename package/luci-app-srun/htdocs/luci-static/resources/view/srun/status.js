@@ -3,7 +3,7 @@
  * Srun 校园网认证 —— 状态页
  *
  * 数据全部来自 /usr/libexec/srun/status.sh（后端做所有判断，这里只渲染）。
- * 轮询用 --fast（跳过中继 AAAA 解析），手动「刷新」走全量。
+ * 轮询用 --fast，手动「刷新」走全量。
  *
  * 为了不依赖 LuCI 的 E()/dom，这里只用原生 DOM 构建节点（最稳）。
  */
@@ -16,9 +16,11 @@ var STATUS_SH = '/usr/libexec/srun/status.sh';
 var APPLY_SH = '/usr/libexec/srun/apply.sh';
 var DIAL_SH = '/usr/libexec/srun/dial.sh';
 var HANGUP_SH = '/usr/libexec/srun/hangup.sh';
+var REDIAL_SH = '/usr/libexec/srun/redial.sh';
 
 var LAMP_COLOR = {
 	connected: '#5cb85c',
+	unconfirmed: '#f0ad4e',
 	dialing: '#f0ad4e',
 	time_wait: '#f0ad4e',
 	unauth: '#999999',
@@ -91,13 +93,21 @@ function runScript(path, args) {
 }
 
 function runJson(path, args) {
-	return runScript(path, args).then(function(res) {
-		try {
-			return JSON.parse(res.stdout);
+	/* 动作脚本即使失败/超时也输出一行 JSON（退出码 1）；先解析 JSON，
+	 * 让页面能展示明确的 code/message，不要把真实错误吞成 "exit 1"。 */
+	return fs.exec(path, args).then(function(res) {
+		var text = String(res.stdout || '').trim();
+		if (text) {
+			try {
+				var r = JSON.parse(text);
+				if (r.ok == null) r.ok = (res.code === 0);
+				return r;
+			}
+			catch (e) {
+				throw new Error(_('后端输出不是合法 JSON：') + text.slice(0, 200));
+			}
 		}
-		catch (e) {
-			throw new Error(_('后端输出不是合法 JSON：') + String(res.stdout || '').slice(0, 200));
-		}
+		throw new Error((res.stderr || '').trim() || (path + ' exit ' + res.code));
 	});
 }
 
@@ -135,6 +145,7 @@ return view.extend({
 
 		this.lastJson = null;
 		this.busy = false;
+		this.canHangup = false;
 
 		this.buttons = {
 			dial: el('button', { 'class': 'btn cbi-button cbi-button-action' }, _('立即拨号')),
@@ -144,6 +155,7 @@ return view.extend({
 			refresh: el('button', { 'class': 'btn cbi-button' }, _('刷新'))
 		};
 
+		this.buttons.hangup.disabled = true;
 		this.buttons.dial.addEventListener('click', function() { return self.act(DIAL_SH, [], _('拨号')); });
 		this.buttons.hangup.addEventListener('click', function() { return self.act(HANGUP_SH, [], _('断开')); });
 		this.buttons.redial.addEventListener('click', function() { return self.redial(); });
@@ -219,19 +231,30 @@ return view.extend({
 		if (this.busy)
 			return Promise.resolve();
 		this.setBusy(true);
+		ui.addNotification(null, el('p', {}, _('正在断开旧会话（等待确认旧会话消失）…')), 'info');
 
-		return runJson(HANGUP_SH, ['--wait', '4']).then(function() {
-			return new Promise(function(resolve) { setTimeout(resolve, 2000); });
-		}).then(function() {
-			return runJson(DIAL_SH, ['--wait', '5']);
+		return runJson(REDIAL_SH, ['--phase', 'down', '--wait', '4']).then(function(r) {
+			if (!r.ok) {
+				ui.addNotification(null, el('p', {}, _('断开失败：') + (r.message || _('未知错误'))), 'danger');
+				return null;
+			}
+			ui.addNotification(null, el('p', {}, _('正在连接新会话（等待连接确认）…')), 'info');
+			return runJson(REDIAL_SH, ['--phase', 'up', '--wait', '5']);
 		}).then(function(r) {
-			ui.addNotification(null, el('p', {}, _('重拨') + '：' + (r.message || _('完成'))),
-				r.ok ? 'info' : 'danger');
-			return self.refresh(true);
+			if (!r) return;
+			if (r.ok)
+				ui.addNotification(null, el('p', {}, _('重拨成功：') + (r.message || '')), 'info');
+			else if (r.code === 'IFUP_FAILED')
+				ui.addNotification(null, el('p', {}, _('拨号失败：') + (r.message || _('未知错误'))), 'danger');
+			else if (r.code === 'TIMEOUT')
+				ui.addNotification(null, el('p', {}, _('等待连接超时：') + (r.message || _('未知错误'))), 'danger');
+			else
+				ui.addNotification(null, el('p', {}, _('重拨失败：') + (r.message || _('未知错误'))), 'danger');
 		}).catch(function(err) {
 			ui.addNotification(null, el('p', {}, _('重拨失败：') + (err.message || String(err))), 'danger');
 		}).then(function() {
 			self.setBusy(false);
+			return self.refresh(true);
 		});
 	},
 
@@ -239,11 +262,14 @@ return view.extend({
 		var k;
 		this.busy = busy;
 		for (k in this.buttons)
-			this.buttons[k].disabled = busy;
+			this.buttons[k].disabled = busy || (k === 'hangup' && !this.canHangup);
 	},
 
 	update: function(st) {
 		var self = this;
+		this.canHangup = !!(st.enabled && (st.active || st.setup_state === 'legacy_pending') &&
+			st.wan && st.wan.iface_valid && st.wan.pppoe_session);
+		this.buttons.hangup.disabled = this.busy || !this.canHangup;
 		var json = JSON.stringify(st);
 
 		if (json === this.lastJson)
@@ -274,6 +300,9 @@ return view.extend({
 			el('h3', {}, _('认证')),
 			table([
 				row(_('状态'), (st.state_text || '') + ' (' + dash(st.state) + ')'),
+				row(_('配置阶段'), dash(st.setup_state) + '　' + (st.active ? _('已生效') : _('未生效')) +
+					(st.state_code ? _('（') + st.state_code + _('）') : '')),
+				row(_('认证状态'), _('尚未确认：本版本不查询认证服务器；仅展示接口、PPPoE 会话和 IPv4 的网络层结果')),
 				el('tr', { 'class': 'tr' }, [
 					el('td', { 'class': 'td', style: 'width:34%;color:#666' }, _('当前 counter')),
 					el('td', { 'class': 'td' }, [
@@ -325,12 +354,16 @@ return view.extend({
 			el('h3', {}, _('WAN')),
 			table([
 				row(_('接口 / 设备'), dash(wan.iface) + ' → ' + dash(wan.l3dev) +
-					'　' + (wan.up ? _('up') : _('down')) + (wan.pending ? _('（拨号中）') : '')),
+					'　' + (wan.interface_up ? _('接口 up') : _('接口 down')) + (wan.pending ? _('（拨号中）') : '')),
+				row(_('分层网络状态'), _('接口已启动：') + fmtBool(wan.interface_up) + _('；PPPoE 会话已建立：') + fmtBool(wan.pppoe_session) +
+					_('；IPv4 已获取：') + fmtBool(wan.ipv4_obtained) + _('；认证状态已确认：') + fmtBool(wan.auth_confirmed)),
+				row(_('接口校验'), wan.iface_valid ? _('有效（proto=pppoe）') : (dash(wan.iface_code) + ' ' + dash(wan.iface_reason))),
 				row(_('IPv4'), dash(wan.ipv4)),
 				row(_('对端'), dash(wan.peer)),
 				row(_('DNS'), dash(wan.dns)),
 				row(_('在线时长'), dash(wan.uptime_h) + '（' + dash(wan.uptime) + _(' 秒）'))
-			])
+			]),
+			el('p', { style: 'color:#666;margin-top:0.3em' }, _('以上只说明 netifd/接口/IPv4 的网络层状态；未向校园网认证服务器确认账号在线。'))
 		]));
 
 		/* ---------- IPv6 ---------- */
@@ -340,37 +373,22 @@ return view.extend({
 			table([
 				row(_('WAN GUA'), dash(ip6.wan_gua)),
 				row(_('LAN RA / DHCPv6'), dash(ip6.lan_ra) + ' / ' + dash(ip6.lan_dhcpv6)),
-				row(_('NAT66'), dash(ip6.nat66) + '　' + dash(ip6.nat66_detail)),
 				row(_('forwarding'), dash(ip6.forwarding))
 			])
 		]));
 
-		/* ---------- 兼容项 ---------- */
+		/* ---------- 校园 DNS ---------- */
 		var compat = st.compat || {};
-		var relayRows = [ row(_('rebind 白名单'),
+		var dnsRows = [ row(_('rebind 白名单'),
 			dash(compat.rebind_domain) + '（' + _('保护开启：') + fmtBool(compat.rebind_protection) +
-			'，' + _('覆盖当前 realm：') + (compat.rebind_ok ? _('是') : _('否')) + '）') ];
-
-		var relay = compat.relay || [];
-		if (!relay.length) {
-			relayRows.push(row(_('中继'), compat.relay_enabled ? _('已启用但没有配置域名') : _('未启用')));
-		}
-		else {
-			for (var i = 0; i < relay.length; i++) {
-				var r = relay[i];
-				relayRows.push(row(_('中继 ') + (i + 1),
-					dash(r.domain) + ' → ' + (r.ip ? dash(r.ip) : _('未应用（应为 ') + dash(r.expected_ip) + '）') +
-					'　' + _('监听 ') + dash(r.listeners) + '/' + dash(r.ports) +
-					(r.target ? '　→ ' + dash(r.target) : _('　目标未解析'))));
-			}
-		}
-		relayRows.push(row(_('中继基址 / 端口'),
-			dash(compat.relay_base_ip) + '　' + dash(compat.relay_ports) +
-			'　resolver=' + dash(compat.relay_resolver)));
+			'，' + _('覆盖当前 realm：') + (compat.rebind_ok ? _('是') : _('否')) +
+			'，' + _('自动维护：') + fmtBool(compat.rebind_whitelist) +
+			'，' + _('可维护域：') + dash(compat.rebind_candidate || '—') +
+			'，' + _('插件记录：') + dash(compat.rebind_managed || '—') + '）') ];
 
 		this.body.appendChild(el('div', { 'class': 'cbi-section' }, [
-			el('h3', {}, _('兼容项')),
-			table(relayRows)
+			el('h3', {}, _('校园 DNS')),
+			table(dnsRows)
 		]));
 
 		/* ---------- 最近日志 ---------- */

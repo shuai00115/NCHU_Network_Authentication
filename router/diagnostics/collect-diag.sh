@@ -23,10 +23,13 @@ VERSION=2026-12-05c
 
 SITE1=${SITE1-}
 SITE2=${SITE2-}
+WAN_IFACE=${WAN_IFACE:-wan}
 OUT=${OUT-/tmp/srun-diag-$(date +%Y%m%d-%H%M%S).txt}
+LOG_FILE=$(cat /etc/srun.log-file 2>/dev/null | tr -d '\r\n')
+[ -n "$LOG_FILE" ] || LOG_FILE=/tmp/srun-pppd.log
 
 # 注意：OpenWrt 把 ppp0 重命名成 pppoe-wan，硬编码 ppp0 会全部取不到。
-PPPDEV=$(ifstatus wan 2>/dev/null | sed -n 's/.*"l3_device":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+PPPDEV=$(ifstatus "$WAN_IFACE" 2>/dev/null | sed -n 's/.*"l3_device":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
 [ -n "${PPPDEV:-}" ] || PPPDEV=pppoe-wan
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -76,10 +79,10 @@ runs 'for t in curl wget nslookup dig ping ping6 traceroute tcpdump; do printf "
 
 # ------------------------------------------------------------------- WAN 状态
 sec "wan state"
-runs "ifstatus wan 2>/dev/null | head -60"
-runs "ifstatus wan6 2>/dev/null | head -40"
-runs "uci show network | sed \"s/password='[^']*'/password='<redacted>'/g\""
-run cat /tmp/srun-pppd.log
+runs "ifstatus $WAN_IFACE 2>/dev/null | head -60"
+runs "ifstatus ${WAN_IFACE}6 2>/dev/null | head -40"
+runs "uci show network | sed \"s/password=.*/password='<redacted>'/\""
+run cat "$LOG_FILE"
 
 # ------------------------------------------------------------- 地址、路由、MTU
 sec "addresses and routes"
@@ -144,7 +147,7 @@ runs "cat /proc/sys/net/ipv4/tcp_mtu_probing 2>/dev/null"
 sec "ipv6"
 runs "uci show dhcp 2>/dev/null | grep -E 'lan|ra|dhcpv6|ndp|master' | head -30"
 runs "cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null"
-runs "ip -6 addr show ppp0 2>/dev/null"
+runs "ip -6 addr show $PPPDEV 2>/dev/null"
 runs "ip -6 route 2>/dev/null | head -20"
 have ping6 && runs "ping6 -c 2 -W 2 2400:3200::1 2>&1"
 have curl && [ -n "$SITE1" ] && runs "curl -6 -sS -o /dev/null --max-time 15 -w 'code=%{http_code} remote_ip=%{remote_ip} total=%{time_total}s\n' https://$SITE1/ 2>&1"

@@ -31,39 +31,96 @@ done
 
 json_fail() { printf '{"ok":false,"ready":false,"message":%s}\n' "$(srun_json_str "$1")"; exit 1; }
 
+# 确认/回滚都会改关键文件：与 apply/self-heal 共用同一把 BusyBox mkdir mutex。
+if [ "$MODE" != check ]; then
+	if ! srun_lock_acquire; then
+		printf '{"ok":false,"ready":false,"message":%s}\n' "$(srun_json_str '另一个 srun 操作正在进行（迁移未开始），请稍后重试')"
+		exit 1
+	fi
+	umask 077
+	MIG_TMP=''
+	trap '[ -z "$MIG_TMP" ] || rm -rf "$MIG_TMP"; srun_lock_release' 0
+	trap 'exit 1' 1 2 15
+	MIG_TMP=$(mktemp -d "$SRUN_TMP/srun-migrate.XXXXXX") || json_fail "无法准备迁移目录"
+	if [ "$MODE" = confirm ]; then
+		SRUN_FORM_STAGE=$MIG_TMP/new
+		srun_private_begin "$SRUN_FORM_STAGE" srun "$SRUN_UCI_FILE" || json_fail "无法读取独立配置，请先处理 srun 暂存"
+	fi
+fi
+
 # ------------------------------------------------------------- 回滚
 BK_ROOT=$SRUN_ETC/srun/backups
 UCI_FIELDS="account identity realm_override realm counter_offset token_file verify_name_length"
+delete_if_present() {
+	srun_config_uci -q get "$1" >/dev/null 2>&1 || return 0
+	srun_config_uci -q delete "$1" 2>/dev/null
+}
+
 restore_uci_values() {
 	local _bk _opt _present _val
 	_bk=$1
 	[ -d "$_bk" ] || return 1
+	SRUN_FORM_STAGE=$MIG_TMP/restore
+	srun_private_begin "$SRUN_FORM_STAGE" srun "$SRUN_UCI_FILE" || return 1
 	for _opt in $UCI_FIELDS; do
 		_present=$(cat "$_bk/uci_$_opt.p" 2>/dev/null) || continue
 		if [ "$_present" = 1 ]; then
 			_val=$(cat "$_bk/uci_$_opt.v" 2>/dev/null)
-			uci set "srun.main.$_opt=$_val" 2>/dev/null || return 1
+			srun_config_uci set "srun.main.$_opt=$_val" 2>/dev/null || return 1
 		else
-			uci -q delete "srun.main.$_opt" 2>/dev/null
+			delete_if_present "srun.main.$_opt" || return 1
 		fi
 	done
-	uci commit srun >/dev/null 2>&1 || return 1
+	srun_private_publish "$SRUN_FORM_STAGE" srun "$SRUN_UCI_FILE" 600 || return 1
+	SRUN_FORM_STAGE=''
 	return 0
 }
 restore_backup() {
-	local _bk _line _present _path _file _tmp
+	local _bk _present _path _file _remove_dns _mode
 	_bk=$1
 	[ -f "$_bk/manifest" ] || return 1
+	_remove_dns=0
+	# 先核对所有文件。真实拨号程序的快照仅用于比较，不能降级系统程序。
 	while IFS='|' read -r _present _path _file; do
-		[ -n "$_path" ] || continue
+		case "$_path" in
+			"$SRUN_DHCP_UCI_FILE"|"$SRUN_PPPD_REAL.prev"|"$SRUN_UCI_FILE") continue ;;
+			"$SRUN_DNS_MANAGED_FILE")
+				if [ "$_present" = 0 ]; then _remove_dns=1; fi
+				continue ;;
+			"$SRUN_PPPD_REAL")
+				if [ "$MODE" = rollback ] && [ "$_present" = 1 ]; then
+					cmp -s "$_bk/$_file" "$_path" || json_fail "原版 pppd 备份已变化，未执行回滚"
+				fi
+				continue ;;
+			"$SRUN_PPPD")
+				if [ "$MODE" = rollback ]; then
+					srun_wrapper_state
+					if [ -e "$_path" ] && [ "$SRUN_WRAPPER_INSTALLED" != 1 ]; then
+						cmp -s "$_bk/$_file" "$_path" || json_fail "系统 pppd 已变化，未执行回滚"
+					fi
+					if [ "$_present" = 1 ] && grep -qF "$SRUN_WRAPPER_MARKER" "$_bk/$_file"; then
+						srun_pppd_probe "$SRUN_PPPD_REAL" || json_fail "当前缺少可用原版 pppd，未执行回滚"
+					fi
+				fi ;;
+		esac
+		[ "$_present" != 1 ] || [ -f "$_bk/$_file" ] || return 1
+	done < "$_bk/manifest"
+	[ ! -s "$SRUN_UCI_DELTA_DIR/srun" ] || return 1
+	if [ "$_remove_dns" = 1 ]; then srun_sync_dns 0 || return 1; fi
+	restore_uci_values "$_bk" || return 1
+	while IFS='|' read -r _present _path _file; do
+		# 兼容旧备份清单，也不回写整个 DHCP、srun 或 pppd.real 文件。
+		case "$_path" in
+			''|"$SRUN_UCI_FILE"|"$SRUN_DHCP_UCI_FILE"|"$SRUN_DNS_MANAGED_FILE"|"$SRUN_PPPD_REAL"|"$SRUN_PPPD_REAL.prev") continue ;;
+		esac
 		if [ "$_present" = 1 ]; then
-			mkdir -p "${_path%/*}" 2>/dev/null
-			cp -p "$_bk/$_file" "$_path" 2>/dev/null || return 1
+			cmp -s "$_bk/$_file" "$_path" && continue
+			_mode=$(srun_file_mode "$_bk/$_file") || return 1
+			srun_atomic_copy "$_bk/$_file" "$_path" "$_mode" || return 1
 		else
 			rm -f "$_path" 2>/dev/null || return 1
 		fi
 	done < "$_bk/manifest"
-	restore_uci_values "$_bk" || return 1
 	return 0
 }
 
@@ -195,14 +252,15 @@ backup_one() {
 for _p in "$SRUN_UCI_FILE" "$SRUN_TOKEN_FILE_LEGACY" "$SRUN_OFFSET_FILE" "$SRUN_REALM_FILE" \
 	"$SRUN_IDENTITY_FILE" "$SRUN_ACCOUNT_FILE" "$SRUN_ACCOUNT_MODE_MARKER" \
 	"$SRUN_ENABLED_FILE" "$SRUN_MANUAL_FILE" "$SRUN_PPPD" "$SRUN_WRAPPER_SRC_MAIN" \
-	"$SRUN_CODEC_PERSIST"; do
+	"$SRUN_CODEC_PERSIST" "$SRUN_PPPD_REAL" \
+	"$SRUN_WAN_IFACE_FILE" "$SRUN_LOG_FILE_RUNTIME" "$SRUN_DNS_MANAGED_FILE"; do
 	backup_one "$_p" || json_fail "备份旧配置失败，未做任何切换"
 done
 
 # 另存 UCI 旧值的逐项快照：实际路由器上 manifest 里的整份 config 已在备份，
 # 这里还允许在只有 uci 命令的测试/快照环境里用 uci set/delete 精确恢复。
 for _opt in $UCI_FIELDS; do
-	if _val=$(uci -q get "srun.main.$_opt" 2>/dev/null); then
+	if _val=$(srun_config_uci -q get "srun.main.$_opt" 2>/dev/null); then
 		printf '1\n' > "$_bk/uci_$_opt.p"
 	else
 		printf '0\n' > "$_bk/uci_$_opt.p"
@@ -212,14 +270,14 @@ for _opt in $UCI_FIELDS; do
 done
 
 # 备份完成后才改 UCI；旧字段删除前的完整 UCI 已在备份里。
-uci set "srun.main.account=$MC_ACCOUNT" || json_fail "写入 UCI account 失败，旧配置未切换"
-uci set "srun.main.identity=$MC_IDENTITY" || json_fail "写入 UCI identity 失败，旧配置未切换"
-uci set "srun.main.realm_override=$MC_REALM_OVERRIDE" || json_fail "写入 UCI realm_override 失败，旧配置未切换"
-uci -q delete srun.main.realm 2>/dev/null
-uci -q delete srun.main.counter_offset 2>/dev/null
-uci -q delete srun.main.token_file 2>/dev/null
-uci -q delete srun.main.verify_name_length 2>/dev/null
-uci commit srun >/dev/null 2>&1 || { restore_backup "$_bk"; json_fail "uci commit srun 失败，已从备份恢复"; }
+srun_config_uci set "srun.main.account=$MC_ACCOUNT" || json_fail "写入 UCI account 失败，旧配置未切换"
+srun_config_uci set "srun.main.identity=$MC_IDENTITY" || json_fail "写入 UCI identity 失败，旧配置未切换"
+srun_config_uci set "srun.main.realm_override=$MC_REALM_OVERRIDE" || json_fail "写入 UCI realm_override 失败，旧配置未切换"
+for _opt in realm counter_offset token_file verify_name_length; do
+	delete_if_present "srun.main.$_opt" || json_fail "删除旧字段失败，旧配置未切换"
+done
+srun_private_publish "$SRUN_FORM_STAGE" srun "$SRUN_UCI_FILE" 600 || json_fail "提交失败或配置已变化，未切换"
+SRUN_FORM_STAGE=''
 
 printf '%s\n' "$_bid" > "$BK_ROOT/latest" 2>/dev/null
 
@@ -229,14 +287,14 @@ printf '%s\n' "$_bid" > "$BK_ROOT/latest" 2>/dev/null
 	restore_backup "$_bk" || json_fail "缺少新版 wrapper 源且自动恢复备份失败；备份仍在 $BK_ROOT/$_bid"
 	json_fail "缺少新版 wrapper 源（$SRUN_WRAPPER_SRC_PKG），已从备份恢复旧配置"
 }
-if ! cp "$SRUN_WRAPPER_SRC_PKG" "$SRUN_WRAPPER_SRC_MAIN" 2>/dev/null || ! chmod 755 "$SRUN_WRAPPER_SRC_MAIN" 2>/dev/null; then
+if ! srun_atomic_copy "$SRUN_WRAPPER_SRC_PKG" "$SRUN_WRAPPER_SRC_MAIN" 755; then
 	restore_backup "$_bk" || json_fail "写持久 wrapper 源失败且自动恢复也失败；备份仍在 $BK_ROOT/$_bid"
 	json_fail "写持久 wrapper 源失败，已从备份恢复旧配置"
 fi
 
 # 在同一个 shell 的子 shell 里 source apply，保留离线测试的 uci mock 函数；
 # 在路由器上 apply 的行为相同（先 set -- 清掉 migrate 的参数）。
-_apply_out=$( set --; . "${SRUN_LIB%/*}/apply.sh" 2>/dev/null )
+_apply_out=$( set --; SRUN_LOCK_BORROW=1; . "${SRUN_LIB%/*}/apply.sh" 2>/dev/null )
 case "$_apply_out" in
 	*'"ok":true'*) : ;;
 	*) restore_backup "$_bk" || json_fail "应用新配置失败，且自动恢复备份也失败；备份仍在 $BK_ROOT/$_bid"

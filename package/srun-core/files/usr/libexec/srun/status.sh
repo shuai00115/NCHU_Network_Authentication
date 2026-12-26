@@ -3,8 +3,8 @@
 # status.sh -- srun 状态采集（LuCI 后端唯一的状态来源）
 #
 # 用法：
-#   status.sh                 # 输出 JSON（默认；含中继 AAAA 解析）
-#   status.sh --fast          # 跳过网络探测（页面轮询用，快）
+#   status.sh                 # 输出 JSON（默认）
+#   status.sh --fast          # 保留兼容参数，供页面轮询
 #   status.sh --text          # 人类可读摘要（SSH 直接验证用，没有 LuCI 也能排查）
 #   status.sh --fast --text
 #
@@ -32,11 +32,10 @@ if [ ! -f "$SRUN_LIB" ]; then
 fi
 . "$SRUN_LIB"
 
-FAST=0
 TEXT=0
 for _arg in "$@"; do
 	case "$_arg" in
-		--fast) FAST=1 ;;
+		--fast) : ;;
 		--text) TEXT=1 ;;
 		-h|--help)
 			printf '%s\n' "usage: status.sh [--fast] [--text]"
@@ -53,8 +52,6 @@ NL='
 '
 W_TXT=""
 W_JSON=""
-R_JSON=""
-R_TXT=""
 L_TXT=""
 P_TXT=""
 LG_JSON=""
@@ -64,8 +61,6 @@ add_warn() {
 	W_TXT="$W_TXT$NL$1"
 	W_JSON="$W_JSON${W_JSON:+,}$(srun_json_str "$1")"
 }
-add_relay_json() { R_JSON="$R_JSON${R_JSON:+,}$1"; }
-add_relay_txt()  { R_TXT="$R_TXT$NL$1"; }
 # 日志一律先 srun_redact 再上屏 / 进 JSON（安全要求 5）
 add_log_json() {
 	_r=$(srun_redact "$1")
@@ -101,6 +96,10 @@ MANUAL_FLAG=0
 ENABLED_FILE=0
 [ -f "$SRUN_ENABLED_FILE" ] && ENABLED_FILE=1
 PLUGIN_VER=$(srun_pppd_plugin_ver)
+REAL_VALID=0
+REAL_MSG=""
+if srun_pppd_probe "$SRUN_PPPD_REAL"; then REAL_VALID=1; fi
+REAL_MSG=$SRUN_PPPD_PROBE_MSG
 
 # ============================ 3. 时间 =======================================
 srun_time_sample
@@ -201,32 +200,39 @@ fi
 
 # ============================ 5. WAN ========================================
 WAN_IFACE=$SRUN_CFG_WAN_IFACE
-L3_JSON=$(ifstatus "$WAN_IFACE" 2>/dev/null)
-WAN_UP_RAW=$(printf '%s' "$L3_JSON" | srun_json_scalar up)
+srun_wan_snapshot "$WAN_IFACE"
+L3_JSON=$SRUN_WAN_JSON
 WAN_PENDING=$(printf '%s' "$L3_JSON" | srun_json_scalar pending)
-WAN_L3DEV=$(printf '%s' "$L3_JSON" | srun_json_scalar l3_device)
+WAN_L3DEV=$SRUN_WAN_DEV
 WAN_UPTIME=$(printf '%s' "$L3_JSON" | srun_json_scalar uptime)
 WAN_DNS=$(printf '%s' "$L3_JSON" | srun_json_scalar dns-server)
-
-WAN_IPV4=""
-WAN_PEER=""
-if [ -n "$WAN_L3DEV" ]; then
-	_inet=$(srun_ip_addrs4 "$WAN_L3DEV" | awk '/inet /{print; exit}')
-	if [ -n "$_inet" ]; then
-		WAN_IPV4=$(printf '%s' "$_inet" | awk '{print $2}' | cut -d/ -f1)
-		WAN_PEER=$(printf '%s' "$_inet" | awk '{for (i=1;i<=NF;i++) if ($i=="peer") print $(i+1)}' | cut -d/ -f1)
-	fi
-fi
+WAN_PROTO=$SRUN_WAN_PROTO
+WAN_IPV4=$SRUN_WAN_IPV4
+WAN_PEER=$SRUN_WAN_PEER
 if [ -z "$WAN_DNS" ]; then
 	WAN_DNS=$(awk '/^nameserver/ {print $2}' /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null | grep -v '^127\.' | head -n 1)
 fi
-WAN_UP=0
-[ "$WAN_UP_RAW" = "true" ] && WAN_UP=1
-[ -n "$WAN_IPV4" ] && WAN_UP=1
+WAN_INTERFACE_UP=$SRUN_WAN_IFACE_UP
+WAN_PPPOE_SESSION=$SRUN_WAN_PPPOE_SESSION
+WAN_IPV4_OBTAINED=$SRUN_WAN_IPV4_OK
+WAN_UP=$SRUN_WAN_UP
 WAN_UPTIME_H=""
 if srun_is_num "$WAN_UPTIME"; then
 	WAN_UPTIME_H=$(printf '%02d:%02d:%02d' \
 		$(( WAN_UPTIME / 3600 )) $(( (WAN_UPTIME % 3600) / 60 )) $(( WAN_UPTIME % 60 )))
+fi
+
+# 所选 WAN 接口的 UCI 语义检查（不存在 / 非 pppoe 都必须明确提示）。
+WAN_IFACE_VALID=0
+WAN_IFACE_CODE=OK
+WAN_IFACE_MSG=""
+if srun_iface_check "$WAN_IFACE"; then
+	WAN_IFACE_VALID=1
+fi
+WAN_IFACE_CODE=$SRUN_IFACE_CHECK_CODE
+WAN_IFACE_MSG=$SRUN_IFACE_CHECK_MSG
+if [ "$WAN_IFACE_VALID" != 1 ]; then
+	add_warn "$WAN_IFACE_MSG"
 fi
 
 # ============================ 6. IPv6 =======================================
@@ -239,25 +245,18 @@ LAN_RA=$(srun_dhcp_lan_get ra)
 LAN_DHCPV6=$(srun_dhcp_lan_get dhcpv6)
 [ -n "$LAN_DHCPV6" ] || LAN_DHCPV6="unset"
 V6_FORWARDING=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)
-NAT66=unsupported
-NAT66_DETAIL="固件无 ip6table_nat.ko：IPv4->IPv6 只能走 socat 中继，不要在这里开 NAT66"
-if grep -qw nat /proc/net/ip6_tables_names 2>/dev/null; then
-	_nat_rules=$(ip6tables-save -t nat 2>/dev/null | grep -c '^-A ')
-	if [ "${_nat_rules:-0}" -gt 0 ] 2>/dev/null; then
-		NAT66=active
-		NAT66_DETAIL="${_nat_rules} 条 NAT66 规则"
-	else
-		NAT66=idle
-		NAT66_DETAIL="nat 表已注册但没有任何规则"
-	fi
-fi
-
-# ============================ 7. 兼容项（rebind / 中继）=====================
+# ============================ 7. 校园 DNS 白名单=====================
 REBIND_DOMAIN=$(srun_dhcp_get rebind_domain)
 REBIND_PROT=$(srun_dhcp_get rebind_protection)
 [ -n "$REBIND_PROT" ] || REBIND_PROT=1
 REBIND_LOCAL=$(srun_dhcp_get rebind_localhost)
 [ -n "$REBIND_LOCAL" ] || REBIND_LOCAL=0
+REBIND_WHITELIST=$SRUN_CFG_REBIND_WHITELIST
+REBIND_CANDIDATE=$(srun_rebind_candidate "$SRUN_CFG_REALM" 2>/dev/null) || REBIND_CANDIDATE=''
+REBIND_MANAGED=""
+if [ -r "$SRUN_DNS_MANAGED_FILE" ]; then
+	REBIND_MANAGED=$(tr '\n' ' ' < "$SRUN_DNS_MANAGED_FILE" | sed 's/[[:space:]]*$//')
+fi
 REBIND_OK=0
 for _t in $REBIND_DOMAIN; do
 	case "$SRUN_CFG_REALM" in
@@ -265,87 +264,16 @@ for _t in $REBIND_DOMAIN; do
 	esac
 done
 if [ "$REBIND_PROT" = 1 ] && [ "$REBIND_OK" != 1 ]; then
-	add_warn "dnsmasq rebind_protection=1 但 $SRUN_CFG_REALM 不在 rebind_domain（${REBIND_DOMAIN:-空}）里：校内域名会被 DNS 重绑定保护拦掉"
-fi
-
-RELAY_ENABLED=$(srun_bool01 "$(srun_compat_get relay_enabled 1)")
-RELAY_BASE_IP=$(srun_compat_get relay_base_ip "")
-RELAY_IFACE=$(srun_compat_get relay_iface br-lan)
-RELAY_PORTS=$(srun_compat_get relay_ports "80 443")
-RELAY_RESOLVER=$(srun_compat_get relay_resolver 10.1.1.1)
-RELAY_DOMAINS=$(srun_uci_list compat relay_domain)
-DNSMASQ_ADDR=$(srun_dhcp_get address)
-
-NETSTAT_LT=""
-if srun_have netstat; then
-	NETSTAT_LT=$(netstat -ltn 2>/dev/null)
-fi
-RELAY_IPADDRS=""
-if [ -n "$RELAY_IFACE" ]; then
-	RELAY_IPADDRS=$(srun_ip_addrs4 "$RELAY_IFACE")
-fi
-
-if [ "$RELAY_ENABLED" = 1 ] && ! srun_have socat; then
-	add_warn "relay_enabled=1 但 socat 未安装（opkg install socat）"
-fi
-
-_ri=0
-while IFS= read -r _rd; do
-	[ -n "$_rd" ] || continue
-	_ri=$(( _ri + 1 ))
-	_rip=""
-	for _e in $DNSMASQ_ADDR; do
-		_e2=${_e#/}
-		if [ "${_e2%%/*}" = "$_rd" ]; then
-			_rip=${_e2#*/}
-			break
+	if [ "$REBIND_WHITELIST" = 1 ]; then
+		if [ -n "$REBIND_CANDIDATE" ]; then
+			add_warn "rebind_whitelist=1 但 $REBIND_CANDIDATE 尚未在 rebind_domain（${REBIND_DOMAIN:-空}）：保存配置或 apply 后自动维护；当前校内域名可能被 DNS 重绑定保护拦掉"
+		else
+			add_warn "rebind_whitelist=1 只自动维护校园域 nchu.edu.cn；当前 realm=$SRUN_CFG_REALM 不在范围，未改动 dnsmasq 白名单"
 		fi
-	done
-	_ripx=""
-	[ -n "$RELAY_BASE_IP" ] && _ripx=$(srun_ip_add "$RELAY_BASE_IP" $(( _ri - 1 )))
-	_ip_present=0
-	if [ -n "$_rip" ]; then
-		printf '%s\n' "$RELAY_IPADDRS" | grep -q " $_rip/" && _ip_present=1
+	else
+		add_warn "dnsmasq rebind_protection=1 但 $SRUN_CFG_REALM 不在 rebind_domain（${REBIND_DOMAIN:-空}），且 rebind_whitelist=0：请手动配置白名单"
 	fi
-	_listen=0
-	_ports_total=0
-	if [ -n "$_rip" ]; then
-		for _p in $RELAY_PORTS; do
-			_ports_total=$(( _ports_total + 1 ))
-			_hit=$(printf '%s\n' "$NETSTAT_LT" | awk -v a="$_rip:$_p" '$4 == a {print "y"; exit}')
-			[ -n "$_hit" ] && _listen=$(( _listen + 1 ))
-		done
-	fi
-	_target=""
-	if [ "$FAST" -eq 0 ] && [ "$RELAY_ENABLED" = 1 ] && [ -n "$_rd" ]; then
-		_target=$(srun_resolve6 "$_rd" "$RELAY_RESOLVER")
-	fi
-
-	if [ "$RELAY_ENABLED" = 1 ]; then
-		if [ -z "$_rip" ]; then
-			add_warn "中继未应用：dnsmasq 没有 /$_rd/ 的 address 覆盖（应指向 ${_ripx:-<未配置 relay_base_ip>}）"
-		elif [ "$_ip_present" != 1 ]; then
-			add_warn "中继 IP $_rip 未配置在 $RELAY_IFACE 上：$_rd 会解析到不可达地址"
-		elif [ "$_listen" -lt "$_ports_total" ]; then
-			add_warn "中继未监听：$_rd -> $_rip 只有 $_listen/$_ports_total 个端口在 LISTEN（socat 未运行？）"
-		elif [ "$FAST" -eq 0 ] && [ -z "$_target" ]; then
-			add_warn "中继目标解析失败：$RELAY_RESOLVER 没给 $_rd 返回 AAAA"
-		fi
-	fi
-
-	add_relay_json "$(printf '{"domain":%s,"ip":%s,"expected_ip":%s,"ip_present":%s,"listening":%s,"listeners":%s,"ports":%s,"target":%s}' \
-		"$(srun_json_str "$_rd")" \
-		"$(srun_json_str "$_rip")" \
-		"$(srun_json_str "$_ripx")" \
-		"$(srun_json_bool "$_ip_present")" \
-		"$(srun_json_bool "$([ "$_listen" -gt 0 ] && echo 1 || echo 0)")" \
-		"$(srun_json_num "$_listen")" \
-		"$(srun_json_num "$_ports_total")" \
-		"$(srun_json_str "$_target")")"
-	add_relay_txt "  $_rd -> ${_rip:-(未应用)} 监听 $_listen/$_ports_total  目标 ${_target:-未解析}"
-done <<EOF
-$RELAY_DOMAINS
-EOF
+fi
 
 # ============================ 8. 日志（脱敏）================================
 if srun_have logread; then
@@ -383,39 +311,113 @@ EOF
 
 # ============================ 10. 状态机 ====================================
 STATE=unauth
-STATE_TEXT="未认证"
+STATE_CODE=UNAUTH
+STATE_TEXT="未连接（认证状态未确认）"
 STATE_REASON=""
-if [ "$WRAPPER_INSTALLED" != 1 ]; then
-	STATE=broken
-	STATE_TEXT="异常：pppd 不是本项目 wrapper"
-	STATE_REASON="${WRAPPER_HOW}（/usr/sbin/pppd）"
-elif [ "$SRUN_CFG_ENABLED" != 1 ]; then
-	STATE=disabled
-	STATE_TEXT="已停用"
-	STATE_REASON="UCI enabled=0"
-elif [ "$SRUN_CFG_MODE" != legacy ] && { [ "$SRUN_CFG_MODE" != account ] || [ "$AUTH_OK" != 1 ]; }; then
-	STATE=unconfigured
-	STATE_TEXT="未配置：原始账号/身份不可用"
-	STATE_REASON="$AUTH_REASON"
-elif [ "$WAN_UP" = 1 ]; then
-	STATE=connected
-	STATE_TEXT="已连接（已认证）"
-	STATE_REASON="WAN 已有 IPv4 $WAN_IPV4"
-elif [ "$SRUN_CFG_REQUIRE_TIME" = 1 ] && [ "$TIME_OK" != 1 ]; then
-	STATE=time_wait
-	STATE_TEXT="等待对时"
-	STATE_REASON="系统时间不可信（year=$YEAR），require_time=1 拦截拨号"
-elif srun_is_num "$DIAL_AGE" && [ "$DIAL_AGE" -le 60 ]; then
-	STATE=dialing
-	STATE_TEXT="拨号中"
-	STATE_REASON="${DIAL_AGE}s 前刚尝试拨号，会话尚未建立"
-else
-	STATE=unauth
-	STATE_TEXT="未认证"
-	if [ "$SRUN_CFG_AUTODIAL" = 1 ]; then
-		STATE_REASON="自动拨号已启用但 WAN 未建立；查看 dmesg/logread 里 pppd 的失败原因"
+SETUP_STATE=unconfigured
+_CHECK_NETWORK=0
+
+if [ "$SRUN_CFG_MODE" = legacy ]; then
+	SETUP_STATE=legacy_pending
+	if [ "$WRAPPER_INSTALLED" != 1 ]; then
+		STATE=broken
+		STATE_CODE=WRAPPER_MISSING
+		STATE_TEXT="异常：旧模型 wrapper 不在位"
+		STATE_REASON="$WRAPPER_HOW（$SRUN_PPPD）"
+	elif [ "$SRUN_CFG_ENABLED" != 1 ]; then
+		STATE=disabled
+		STATE_CODE=DISABLED
+		STATE_TEXT="已停用（旧配置待迁移）"
+		STATE_REASON="UCI enabled=0"
 	else
-		STATE_REASON="手动模式：等待「立即拨号」或 ifup $WAN_IFACE"
+		_CHECK_NETWORK=1
+	fi
+elif [ "$SRUN_CFG_MODE" != account ]; then
+	SETUP_STATE=unconfigured
+	STATE=unconfigured
+	STATE_CODE=UNCONFIGURED
+	STATE_TEXT="未配置（尚未启用校园网认证）"
+	STATE_REASON="$AUTH_REASON"
+elif [ "$AUTH_OK" != 1 ] || [ "$WAN_IFACE_VALID" != 1 ]; then
+	SETUP_STATE=invalid_config
+	STATE=unconfigured
+	STATE_CODE=CONFIG_INVALID
+	STATE_TEXT="未配置：账号或 WAN 接口配置无效"
+	if [ "$AUTH_OK" != 1 ]; then
+		STATE_REASON="$AUTH_REASON"
+	else
+		STATE_REASON="$WAN_IFACE_MSG"
+	fi
+elif [ "$SRUN_CFG_ENABLED" != 1 ]; then
+	SETUP_STATE=configured_disabled
+	STATE=disabled
+	STATE_CODE=DISABLED
+	STATE_TEXT="已停用"
+	STATE_REASON="UCI enabled=0（账号配置已保留）"
+elif [ "$WRAPPER_INSTALLED" != 1 ] || [ "$WRAPPER_HOW" = legacy-marker ] || [ "$REAL_VALID" != 1 ]; then
+	SETUP_STATE=core_broken
+	STATE=broken
+	STATE_CODE=CORE_BROKEN
+	STATE_TEXT="异常：pppd wrapper 或原版备份不可用"
+	if [ "$WRAPPER_INSTALLED" != 1 ]; then
+		STATE_REASON="wrapper 未安装：$WRAPPER_HOW（$SRUN_PPPD）"
+	elif [ "$WRAPPER_HOW" = legacy-marker ]; then
+		STATE_REASON="仍在运行旧 token 模型 wrapper；需要自愈切换到共享 codec"
+	else
+		STATE_REASON="原版备份 $SRUN_PPPD_REAL 不可用：$REAL_MSG"
+	fi
+else
+	SETUP_STATE=enabled
+	_CHECK_NETWORK=1
+fi
+
+ACTIVE=0
+[ "$SETUP_STATE" = enabled ] && ACTIVE=1
+
+if [ "$_CHECK_NETWORK" = 1 ]; then
+	if [ "$SRUN_WAN_VALID" != 1 ] || [ "$WAN_PROTO" != pppoe ]; then
+		STATE=unconfirmed
+		STATE_CODE=NETWORK_UNCONFIRMED
+		STATE_TEXT="未确认 PPPoE 会话"
+		STATE_REASON="接口状态读取失败或实际协议不是 PPPoE"
+	elif [ "$WAN_IPV4_OBTAINED" = 1 ] && [ "$WAN_PPPOE_SESSION" = 1 ]; then
+		STATE=connected
+		STATE_CODE=CONNECTED_UNVERIFIED
+		STATE_TEXT="已连接（IPv4 已获取，认证状态未确认）"
+		STATE_REASON="接口 up，PPPoE 会话 $WAN_L3DEV 已建立并取得 IPv4 $WAN_IPV4；本版本不查询认证服务器，不能断言认证成功"
+	elif [ "$SRUN_CFG_REQUIRE_TIME" = 1 ] && [ "$TIME_OK" != 1 ]; then
+		STATE=time_wait
+		STATE_CODE=TIME_NOT_READY
+		STATE_TEXT="等待对时（时间未通过可信范围）"
+		STATE_REASON="系统时间未通过完整日期/epoch 范围检查（year=$YEAR），require_time=1 拦截拨号；这不等于已确认 NTP 同步"
+	elif [ "$WAN_PENDING" = true ]; then
+		STATE=dialing
+		STATE_CODE=DIALING
+		STATE_TEXT="拨号中"
+		STATE_REASON="network 接口报告 pending；尚未确认 PPPoE 会话与 IPv4"
+	elif srun_is_num "$DIAL_AGE" && [ "$DIAL_AGE" -le 60 ]; then
+		STATE=dialing
+		STATE_CODE=DIALING
+		STATE_TEXT="拨号中"
+		STATE_REASON="${DIAL_AGE}s 前刚尝试拨号，尚未确认新会话建立"
+	elif [ "$WAN_INTERFACE_UP" = 1 ]; then
+		STATE=unconfirmed
+		STATE_CODE=NETWORK_UNCONFIRMED
+		STATE_TEXT="接口已启动，尚未确认 PPPoE 会话与 IPv4"
+		if [ "$WAN_PPPOE_SESSION" != 1 ]; then
+			STATE_REASON="network 接口 up=true，但没有 l3_device / PPPoE 会话；认证状态未确认"
+		else
+			STATE_REASON="PPPoE 会话 $WAN_L3DEV 已建立，但未取得 IPv4；认证状态未确认"
+		fi
+	else
+		STATE=unauth
+		STATE_CODE=UNAUTH
+		STATE_TEXT="未连接（认证状态未确认）"
+		if [ "$SRUN_CFG_AUTODIAL" = 1 ]; then
+			STATE_REASON="自动拨号只在启动时尝试一次，不是持续重连；当前 WAN 未建立，请查看 dmesg/logread 的 pppd 失败原因"
+		else
+			STATE_REASON="手动模式：等待「立即拨号」「重拨」或 ifup $WAN_IFACE"
+		fi
 	fi
 fi
 
@@ -426,16 +428,17 @@ if [ "$TEXT" = 1 ]; then
 	printf 'Srun 校园网认证 status.sh %s\n' "$SRUN_VER"
 	printf '  %-10s %s\n' "采集时间" "$NOW_TS"
 	printf '  %-10s %s [%s]\n' "总状态" "$STATE_TEXT" "$STATE"
+	printf '  %-10s %s [%s]\n' "配置阶段" "$SETUP_STATE" "$STATE_CODE"
 	[ -n "$STATE_REASON" ] && printf '  %-10s %s\n' "" "$STATE_REASON"
 	printf '\n-- 开关 --\n'
 	printf '  %-10s %s\n' "总开关" "$([ "$SRUN_CFG_ENABLED" = 1 ] && echo 已启用 || echo 已停用)（来源：$SRUN_CFG_SOURCE）"
 	printf '  %-10s %s\n' "拨号模式" "$DIAL_MODE（autodial=$SRUN_CFG_AUTODIAL，$SRUN_MANUAL_FILE $([ "$MANUAL_FLAG" = 1 ] && echo 存在 || echo 不存在)）"
 	printf '  %-10s %s\n' "wrapper" "$([ "$WRAPPER_INSTALLED" = 1 ] && echo 在位 || echo 缺失)（$WRAPPER_HOW）"
-	printf '  %-10s %s\n' "pppd.real" "$([ "$REAL_EXISTS" = 1 ] && echo 存在 || echo 缺失)"
+	printf '  %-10s %s\n' "pppd.real" "$([ "$REAL_VALID" = 1 ] && echo 可用 || echo 不可用)（$REAL_MSG）"
 	printf '  %-10s %s\n' "apply 差异" "$([ "$APPLY_NEEDED" = 1 ] && echo "$APPLY_NEEDED 项（需要 apply.sh）" || echo 无)"
 	printf '\n-- 时间 --\n'
 	printf '  %-10s %s\n' "本地时间" "$NOW_TS（开机 ${PROC_UPTIME:-?}s）"
-	printf '  %-10s %s\n' "时间可信" "$([ "$TIME_OK" = 1 ] && echo 是 || echo 否)（year=$YEAR）"
+	printf '  %-10s %s\n' "时间范围" "$([ "$TIME_OK" = 1 ] && echo 通过 || echo 未通过)（year=$YEAR；完整日期/epoch 检查，不等于已确认 NTP）"
 	printf '  %-10s %s\n' "NTP 进程" "$([ "$NTP_RUNNING" = 1 ] && echo 运行中 || echo 未运行)"
 	[ -n "$SKEW_HINT" ] && printf '  %-10s %s\n' "counter 校验" "$SKEW_HINT"
 	printf '\n-- 认证 --\n'
@@ -458,7 +461,11 @@ if [ "$TEXT" = 1 ]; then
 		printf '  %-10s %s\n' "上次拨号" "无记录（$SRUN_CFG_LOG_FILE）"
 	fi
 	printf '\n-- WAN --\n'
-	printf '  %-10s %s\n' "接口" "$WAN_IFACE -> ${WAN_L3DEV:-?}  $([ "$WAN_UP" = 1 ] && echo up || echo down)$([ "$WAN_PENDING" = true ] && echo "（pending）")"
+	printf '  %-10s %s\n' "接口" "$WAN_IFACE -> ${WAN_L3DEV:-?}  $([ "$WAN_INTERFACE_UP" = 1 ] && echo up || echo down)$([ "$WAN_PENDING" = true ] && echo "（pending）")"
+	printf '  %-10s %s\n' "接口校验" "$([ "$WAN_IFACE_VALID" = 1 ] && echo 有效 || echo 无效)（${WAN_IFACE_CODE}${WAN_IFACE_MSG:+：$WAN_IFACE_MSG}）"
+	printf '  %-10s %s\n' "PPPoE 会话" "$([ "$WAN_PPPOE_SESSION" = 1 ] && echo 已建立 || echo 未确认)  接口 up=$WAN_INTERFACE_UP"
+	printf '  %-10s %s\n' "IPv4 获取" "$([ "$WAN_IPV4_OBTAINED" = 1 ] && echo 已获取 || echo 未获取)  $WAN_IPV4"
+	printf '  %-10s %s\n' "认证确认" "尚未确认（本版本不查询认证服务器）"
 	printf '  %-10s %s\n' "IPv4" "${WAN_IPV4:-—}"
 	printf '  %-10s %s\n' "对端" "${WAN_PEER:-—}"
 	printf '  %-10s %s\n' "DNS" "${WAN_DNS:-—}"
@@ -466,16 +473,9 @@ if [ "$TEXT" = 1 ]; then
 	printf '\n-- IPv6 --\n'
 	printf '  %-10s %s\n' "WAN GUA" "${WAN_GUA:-—}"
 	printf '  %-10s %s\n' "LAN RA" "$LAN_RA / dhcpv6=$LAN_DHCPV6"
-	printf '  %-10s %s\n' "NAT66" "$NAT66（$NAT66_DETAIL）"
 	printf '  %-10s %s\n' "forwarding" "${V6_FORWARDING:-?}"
 	printf '\n-- 兼容项 --\n'
-	printf '  %-10s %s\n' "rebind" "${REBIND_DOMAIN:-<空>}（protection=$REBIND_PROT，覆盖 realm=$([ "$REBIND_OK" = 1 ] && echo 是 || echo 否)）"
-	printf '  %-10s %s\n' "中继" "$([ "$RELAY_ENABLED" = 1 ] && echo 启用 || echo 停用) base=${RELAY_BASE_IP:-<空>} iface=$RELAY_IFACE ports=$RELAY_PORTS resolver=$RELAY_RESOLVER"
-	if [ -n "$R_TXT" ]; then
-		printf '%s\n' "$R_TXT"
-	else
-		printf '  %s\n' "（没有配置 relay_domain）"
-	fi
+	printf '  %-10s %s\n' "rebind" "${REBIND_DOMAIN:-<空>}（protection=$REBIND_PROT，覆盖 realm=$([ "$REBIND_OK" = 1 ] && echo 是 || echo 否)，whitelist=$REBIND_WHITELIST，managed=${REBIND_MANAGED:-无}）"
 	printf '\n-- 最近日志 --\n'
 	if [ -n "$L_TXT" ]; then
 		printf '%s\n' "$L_TXT" | grep . | sed -e 's/^/  /'
@@ -505,6 +505,9 @@ cat <<EOF
   "state": $(srun_json_str "$STATE"),
   "state_text": $(srun_json_str "$STATE_TEXT"),
   "state_reason": $(srun_json_str "$STATE_REASON"),
+  "state_code": $(srun_json_str "$STATE_CODE"),
+  "setup_state": $(srun_json_str "$SETUP_STATE"),
+  "active": $(srun_json_bool "$ACTIVE"),
   "enabled": $(srun_json_bool "$SRUN_CFG_ENABLED"),
   "dial_mode": $(srun_json_str "$DIAL_MODE"),
   "model": $(srun_json_str "$SRUN_CFG_MODE"),
@@ -525,12 +528,18 @@ cat <<EOF
     "require_time": $(srun_json_bool "$SRUN_CFG_REQUIRE_TIME"),
     "wait_seconds": $(srun_json_num "$SRUN_CFG_WAIT_SECONDS"),
     "log_file": $(srun_json_str "$SRUN_CFG_LOG_FILE"),
-    "wan_iface": $(srun_json_str "$WAN_IFACE")
+    "wan_iface": $(srun_json_str "$WAN_IFACE"),
+    "wan_iface_valid": $(srun_json_bool "$WAN_IFACE_VALID"),
+    "wan_iface_code": $(srun_json_str "$WAN_IFACE_CODE"),
+    "wan_iface_reason": $(srun_json_str "$WAN_IFACE_MSG"),
+    "rebind_whitelist": $(srun_json_bool "$REBIND_WHITELIST")
   },
   "wrapper": {
     "installed": $(srun_json_bool "$WRAPPER_INSTALLED"),
     "how": $(srun_json_str "$WRAPPER_HOW"),
     "real_exists": $(srun_json_bool "$REAL_EXISTS"),
+    "real_valid": $(srun_json_bool "$REAL_VALID"),
+    "real_probe": $(srun_json_str "$REAL_MSG"),
     "real_path": $(srun_json_str "$SRUN_PPPD_REAL"),
     "source_exists": $(srun_json_bool "$WRAPPER_SRC_EXISTS"),
     "source_path": $(srun_json_str "${WRAPPER_SRC:-}"),
@@ -547,7 +556,9 @@ cat <<EOF
     "ntp_running": $(srun_json_bool "$NTP_RUNNING"),
     "counter_expected": $(srun_json_str "$COUNTER"),
     "last_attempt_age_s": $(srun_json_num "$DIAL_AGE"),
-    "skew_hint": $(srun_json_str "$SKEW_HINT")
+    "skew_hint": $(srun_json_str "$SKEW_HINT"),
+    "basis": "full_date_epoch_range",
+    "ntp_confirmed": false
   },
   "auth": {
     "ok": $(srun_json_bool "$AUTH_OK"),
@@ -572,14 +583,20 @@ cat <<EOF
     "peer": $(srun_json_str "$WAN_PEER"),
     "dns": $(srun_json_str "$WAN_DNS"),
     "uptime": $(srun_json_num "$WAN_UPTIME"),
-    "uptime_h": $(srun_json_str "$WAN_UPTIME_H")
+    "uptime_h": $(srun_json_str "$WAN_UPTIME_H"),
+    "interface_up": $(srun_json_bool "$WAN_INTERFACE_UP"),
+    "pppoe_session": $(srun_json_bool "$WAN_PPPOE_SESSION"),
+    "ipv4_obtained": $(srun_json_bool "$WAN_IPV4_OBTAINED"),
+    "auth_confirmed": false,
+    "proto": $(srun_json_str "$WAN_PROTO"),
+    "iface_valid": $(srun_json_bool "$WAN_IFACE_VALID"),
+    "iface_code": $(srun_json_str "$WAN_IFACE_CODE"),
+    "iface_reason": $(srun_json_str "$WAN_IFACE_MSG")
   },
   "ipv6": {
     "wan_gua": $(srun_json_str "$WAN_GUA"),
     "lan_ra": $(srun_json_str "$LAN_RA"),
     "lan_dhcpv6": $(srun_json_str "$LAN_DHCPV6"),
-    "nat66": $(srun_json_str "$NAT66"),
-    "nat66_detail": $(srun_json_str "$NAT66_DETAIL"),
     "forwarding": $(srun_json_num "$V6_FORWARDING")
   },
   "compat": {
@@ -587,12 +604,9 @@ cat <<EOF
     "rebind_protection": $(srun_json_bool "$REBIND_PROT"),
     "rebind_localhost": $(srun_json_bool "$REBIND_LOCAL"),
     "rebind_ok": $(srun_json_bool "$REBIND_OK"),
-    "relay_enabled": $(srun_json_bool "$RELAY_ENABLED"),
-    "relay_base_ip": $(srun_json_str "$RELAY_BASE_IP"),
-    "relay_iface": $(srun_json_str "$RELAY_IFACE"),
-    "relay_ports": $(srun_json_str "$RELAY_PORTS"),
-    "relay_resolver": $(srun_json_str "$RELAY_RESOLVER"),
-    "relay": [ $R_JSON ]
+    "rebind_whitelist": $(srun_json_bool "$REBIND_WHITELIST"),
+    "rebind_candidate": $(srun_json_str "$REBIND_CANDIDATE"),
+    "rebind_managed": $(srun_json_str "$REBIND_MANAGED")
   },
   "logs": {
     "recent": [ $LG_JSON ],

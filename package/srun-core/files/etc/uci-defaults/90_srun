@@ -40,30 +40,30 @@ if [ -z "$_account" ] && [ ! -e "$ACCOUNT_MARKER" ] && {
 fi
 
 # ------------------------------------------------------------- 1. 段与默认值
-uci -q get srun.main >/dev/null 2>&1 || uci set srun.main=srun
-uci -q get srun.compat >/dev/null 2>&1 || uci set srun.compat=compat
+uci -q get srun.main >/dev/null 2>&1 || uci set srun.main=srun || { log 'uci set srun.main 失败'; exit 1; }
+uci -q get srun.compat >/dev/null 2>&1 || uci set srun.compat=compat || { log 'uci set srun.compat 失败'; exit 1; }
 
 setdef() {
 	# 用 uci 的退出码判断字段是否存在；空值也是合法值（account/realm_override 默认空）。
 	uci -q get "srun.$1.$2" >/dev/null 2>&1 && return 0
-	uci set "srun.$1.$2=$3"
+	uci set "srun.$1.$2=$3" || { log "uci set srun.$1.$2 失败"; return 1; }
 }
 
-setdef main enabled 1
-setdef main account ''
-setdef main identity student
-setdef main realm_override ''
-setdef main autodial 0
-setdef main wait_seconds 900
-setdef main require_time 1
-setdef main log_file "$SRUN_TMP/srun-pppd.log"
-setdef main wan_iface wan
-setdef compat rebind_whitelist 1
-setdef compat relay_enabled 1
-setdef compat relay_base_ip 192.168.1.53
-setdef compat relay_iface br-lan
-setdef compat relay_ports '80 443'
-setdef compat relay_resolver 10.1.1.1
+# 全新安装默认关闭，填写有效账号并由用户启用后才接管 pppd。
+# 旧现场/UCI 已有 enabled 时 setdef 不会覆盖；旧 legacy 若没有 UCI 值则沿用
+# 旧 /etc/srun.enabled 文件是否存在，避免升级后把正常旧链路停掉。
+_enabled_default=0
+if [ "$LEGACY" = 1 ] && [ -f "$SRUN_ETC/srun.enabled" ]; then _enabled_default=1; fi
+setdef main enabled "$_enabled_default" || exit 1
+setdef main account '' || exit 1
+setdef main identity student || exit 1
+setdef main realm_override '' || exit 1
+setdef main autodial 0 || exit 1
+setdef main wait_seconds 900 || exit 1
+setdef main require_time 1 || exit 1
+setdef main log_file "$SRUN_TMP/srun-pppd.log" || exit 1
+setdef main wan_iface wan || exit 1
+setdef compat rebind_whitelist 1 || exit 1
 
 # --------------------------------------------------------- 2. 旧现场只提示
 if [ "$LEGACY" = 1 ]; then
@@ -71,7 +71,7 @@ if [ "$LEGACY" = 1 ]; then
 else
 	_account=$(uci -q get srun.main.account 2>/dev/null)
 	if [ -z "$_account" ]; then
-		log "全新/未配置：请到 LuCI「配置」页填写原始账号（本地部分）并选择身份"
+		log "全新/未配置：默认关闭，未接管 pppd。请到 LuCI「配置」页填写原始账号并选择身份，再启用"
 	fi
 fi
 
@@ -81,13 +81,20 @@ uci commit srun || {
 	exit 1
 }
 
-_v=$(uci -q get network.wan.auto 2>/dev/null)
+_wan=$(uci -q get srun.main.wan_iface 2>/dev/null)
+[ -n "$_wan" ] || _wan=wan
+_v=$(uci -q get "network.$_wan.auto" 2>/dev/null)
 if [ "$_v" != "0" ]; then
-	log "注意：network.wan.auto=${_v:-<未设置>}，建议设为 0 交给 /etc/init.d/srun 控制拨号时机（本脚本不自动改 network）"
+	log "注意：network.$_wan.auto=${_v:-<未设置>}，建议设为 0 交给 /etc/init.d/srun 控制拨号时机（本脚本不自动改 network）"
 fi
 
-if [ -f /usr/sbin/pppd ] && ! grep -qF 'Route A: pppd wrapper' /usr/sbin/pppd 2>/dev/null; then
-	log "注意：/usr/sbin/pppd 不是本项目 wrapper，需要执行一键自愈（/usr/libexec/srun/apply.sh）"
+_en=$(uci -q get srun.main.enabled 2>/dev/null)
+_acc=$(uci -q get srun.main.account 2>/dev/null)
+if [ "$LEGACY" != 1 ] && [ "$_en" = 1 ] && [ -n "$_acc" ] && [ -f /usr/sbin/pppd ] && ! grep -qF 'Route A: pppd wrapper' /usr/sbin/pppd 2>/dev/null; then
+	log "注意：已配置且启用，但 /usr/sbin/pppd 不是本项目 wrapper，需要执行保存/一键自愈"
+fi
+if [ "$LEGACY" = 1 ]; then
+	log "旧现场保持原状；未自动迁移、未修改旧 wrapper。"
 fi
 
 log "完成：$SRUN_ETC/config/srun 已就绪（uci show srun 查看）"

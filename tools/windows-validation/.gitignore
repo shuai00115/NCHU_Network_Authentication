@@ -1,4 +1,5 @@
 .secrets/
+reports/
 test-log.txt
 *.pcapng
 *.pcap

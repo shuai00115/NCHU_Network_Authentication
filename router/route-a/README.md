@@ -1,6 +1,6 @@
 # Route A：pppd wrapper（account 模型）
 
-> 2026-12-18 重构后的现行说明。旧版本的“读取 token/offset、%05x、固定 43 字节”仅见历史文档与备份，不再有效。完整依据见 [docs/09-windows-client-analysis-and-refactor.md](../docs/09-windows-client-analysis-and-refactor.md)。
+> 2026-12-18 重构后的现行说明。旧版本的“读取 token/offset、%05x、固定 43 字节”仅见历史文档与备份，不再有效。完整依据见 [docs/09-windows-client-analysis-and-refactor.md](../../docs/09-windows-client-analysis-and-refactor.md)。
 
 适用：Redmi AX3000 / OpenWrt 21.02.7 / pppd 2.4.8。本目录的 [pppd-wrapper.sh](pppd-wrapper.sh) 被安装为 `/usr/sbin/pppd`；原 pppd 在 `/usr/sbin/pppd.real`。
 
@@ -29,7 +29,7 @@ wrapper 只处理本项目的 Srun PPPoE 调用：
 
 ## 2. 配置源与安装
 
-唯一人工配置源是 UCI（见 [package/README.md](../package/README.md) §4）：
+唯一人工配置源是 UCI（见 [package/README.md](../../package/README.md) §4）：
 
 ```uci
 option account '...'          # 原始账号本地部分，不是 token
@@ -63,12 +63,13 @@ option realm_override ''      # 可选高级覆盖
 - `/etc/srun/codec.sh`
 - `/usr/sbin/pppd`（由 apply/wrapper source 安装）
 
-保留配置升级固件后，`/usr/sbin/pppd` 可能变成新原版，`/etc/srun/pppd.real` 可能过期。可执行：
+保留配置升级固件后，`/usr/sbin/pppd` 可能变成新原版，`/usr/sbin/pppd.real` 可能过期。**不要手工删除 pppd.real**；直接执行（v0.2.1 会验证原版与备份）：
 ```sh
-rm -f /etc/srun/pppd.real
 /etc/init.d/srun heal
 ```
-先确认当前不在 legacy_pending（账号未确认迁移时不要调用可能会误触网络的动作；自愈本身不拨号）。
+新版原版会重新备份，旧备份归档为 `/usr/sbin/pppd.real.prev`；无法确认时拒绝覆盖并提示人工检查。先确认当前不在 legacy_pending（账号未确认迁移时不要调用可能会误触网络的动作；自愈本身不拨号）。
+
+接口匹配：wrapper 只处理 `ipparam` 等于 `/etc/srun.wan-iface` 的 PPPoE 调用，其它连接透传。启用需存在且 `proto=pppoe` 的 network 接口。默认配置 enabled=0。
 
 ## 5. 检查
 

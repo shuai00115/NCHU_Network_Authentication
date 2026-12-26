@@ -32,6 +32,9 @@ new_legacy_case() {
     D=$WORK/$SC
     rm -rf "$D"; mkdir -p "$D/uci" "$D/etc" "$D/tmp" "$D/mock" "$D/sbin" "$D/config" "$D/etc/srun"
     : > "$D/config/srun"
+	mkdir -p "$D/etc/config" "$D/mock/sys-net" "$D/uci-delta"
+	: > "$D/etc/config/network"
+	: > "$D/etc/config/dhcp"
     uci_set srun.main srun
     uci_set srun.main.enabled 1
     uci_set srun.main.account ''
@@ -46,11 +49,9 @@ new_legacy_case() {
     uci_set srun.main.require_time 1
     uci_set srun.main.log_file "$D/tmp/srun-pppd.log"
     uci_set srun.main.wan_iface wan
-    uci_set srun.compat.relay_enabled 0
-    uci_set srun.compat.relay_base_ip 192.168.1.53
-    uci_set srun.compat.relay_iface br-lan
-    uci_set srun.compat.relay_ports '80 443'
-    uci_set srun.compat.relay_resolver 10.1.1.1
+    uci_set network.wan interface
+    uci_set network.wan.proto pppoe
+    uci_set network.wan.password synthetic-password-20230001
     uci_set dhcp.@dnsmasq[0].rebind_domain nchu.edu.cn
     uci_set dhcp.@dnsmasq[0].rebind_protection 1
     uci_set dhcp.lan.ra disabled
@@ -67,9 +68,12 @@ exec /usr/sbin/pppd.real "$@"
 '
     cp "$D/etc/srun/pppd-wrapper.sh" "$D/sbin/pppd"
     chmod 755 "$D/sbin/pppd" 2>/dev/null || :
-    put sbin/pppd.real binary
+    put sbin/pppd.real '#!/bin/sh
+echo pppd version 2.4.8-stub
+'
+	chmod 755 "$D/sbin/pppd.real" || exit 1
     put mock/ntpd ''
-    put mock/ifstatus.json '{ "up": false, "pending": false, "l3_device": "pppoe-wan" }'
+    put mock/ifstatus.json '{ "proto":"pppoe", "up": false, "pending": false, "l3_device": "pppoe-wan" }'
     put mock/ip4.txt ''
     put mock/ip6.txt ''
 }
@@ -83,12 +87,14 @@ export_env() {
     SRUN_PPPD_REAL=$D/sbin/pppd.real
     SRUN_WRAPPER_SRC_PKG=$WRAPPER
     SRUN_PPPD_PLUGIN_DIR=$D/plugin
-    SRUN_RELAY_STATE=$D/relay-state
+    SRUN_UCI_DELTA_DIR=$D/uci-delta
+    SRUN_DNSMASQ_INIT=$D/no-dnsmasq-init
     M_SC_DIR=$D
     SRUN_CODEC_TEST_NOW='2026-12-18 01:02:03'
     SRUN_CODEC_TEST_EPOCH=1797526923
     export SRUN_LIB SRUN_CODEC SRUN_ETC SRUN_UCI_FILE SRUN_TMP SRUN_PPPD SRUN_PPPD_REAL
-    export SRUN_WRAPPER_SRC_PKG SRUN_PPPD_PLUGIN_DIR SRUN_RELAY_STATE M_SC_DIR
+    export SRUN_WRAPPER_SRC_PKG SRUN_PPPD_PLUGIN_DIR M_SC_DIR
+    export SRUN_UCI_DELTA_DIR SRUN_DNSMASQ_INIT
     export SRUN_CODEC_TEST_NOW SRUN_CODEC_TEST_EPOCH
 }
 run_mig() { export_env; sh "$TESTDIR/run-action.sh" migrate.sh "$@" > "$D/out.json" 2> "$D/err.txt"; RC=$?; OUT=$D/out.json; }
@@ -155,7 +161,33 @@ check 'migrated no account leak' hasnt '20230001'
 check 'migrated no encoded leak' hasnt '3634363734343435'
 check 'migrated no {S4} leak' hasnt '{S4}'
 
+cp "$D/sbin/pppd.real" "$D/real.before"
+put sbin/pppd.real '#!/bin/sh
+echo pppd version 2.5.1-new
+'
 run_mig --rollback "$_bid"
+check 'rollback 拦截已更新的原版' test "$RC" -ne 0
+check 'rollback 不降级原版' grep -q '2.5.1-new' "$D/sbin/pppd.real"
+check 'rollback 拒绝时保留账号标记' test -f "$D/etc/srun/.account-mode"
+cp "$D/real.before" "$D/sbin/pppd.real"
+cp "$D/sbin/pppd" "$D/new.wrapper"
+put sbin/pppd '#!/bin/sh
+echo pppd version 2.5.2-new
+'
+run_mig --rollback "$_bid"
+check 'rollback 拦截系统新装的拨号程序' test "$RC" -ne 0
+check 'rollback 不覆盖系统新装的拨号程序' grep -q '2.5.2-new' "$D/sbin/pppd"
+cp "$D/new.wrapper" "$D/sbin/pppd"
+# 旧清单可能要求恢复整个 DHCP 和归档副本，必须忽略。
+printf '0|%s|old_dhcp\n0|%s|old_prev\n' "$D/etc/config/dhcp" "$D/sbin/pppd.real.prev" >> "$_bk/manifest"
+put etc/config/dhcp 'later change'
+put sbin/pppd.real.prev 'new archive'
+uci_set srun.main.wait_seconds 123
+run_mig --rollback "$_bid"
+check 'rollback 保留迁移后的 DHCP 配置' grep -qx 'later change' "$D/etc/config/dhcp"
+check 'rollback 保留归档副本' grep -qx 'new archive' "$D/sbin/pppd.real.prev"
+eq 'rollback 保留迁移后修改的无关字段' "$(uci_get srun.main.wait_seconds)" 123
+eq 'rollback 保留用户原有白名单' "$(uci_get dhcp.@dnsmasq[0].rebind_domain)" nchu.edu.cn
 eq 'rollback rc' "$RC" '0'
 check 'rollback ok=true' has '"ok":true'
 eq 'rollback UCI account 空' "$(uci_get srun.main.account)" ''
@@ -232,6 +264,25 @@ run_dial --wait 1
 check 'legacy dial allowed' test -f "$D/mock/ifup.calls"
 check 'legacy dial not rejected' hasnt '"ok":false'
 run_mig --check; check 'dial does not migrate' test "$(uci_get srun.main.account)" = ''
+
+new_legacy_case script_import
+rm -f "$D/uci/srun_main_enabled" "$D/uci/srun_main_counter_offset" "$D/uci/srun_main_token_file"
+run_uci_defaults
+eq '纯脚本安装首次继承启用标记' "$(uci_get srun.main.enabled)" 1
+uci_set srun.main.enabled 0
+run_uci_defaults
+eq '用户显式停用优先于旧标记' "$(uci_get srun.main.enabled)" 0
+
+new_legacy_case owned_dns
+uci_set srun.compat.rebind_whitelist 1
+uci_set dhcp.@dnsmasq[0].rebind_domain corp.example
+run_mig --confirm
+check '迁移已添加托管白名单' test -f "$D/etc/srun/rebind-managed"
+uci_set dhcp.@dnsmasq[0].rebind_domain 'corp.example nchu.edu.cn later.example'
+run_mig --rollback
+eq '托管白名单可撤销' "$RC" 0
+eq '仅移除迁移新增的托管域' "$(uci_get dhcp.@dnsmasq[0].rebind_domain | tr -d ' ')" 'corp.examplelater.example'
+check '撤销后移除标记' test ! -e "$D/etc/srun/rebind-managed"
 
 new_legacy_case uci_defaults
 cp "$D/sbin/pppd" "$D/pppd.before"; cp "$D/etc/srun.token" "$D/token.before"

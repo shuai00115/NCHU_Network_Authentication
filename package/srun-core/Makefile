@@ -5,8 +5,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=srun-core
-PKG_VERSION:=0.2.0
-PKG_RELEASE:=1
+PKG_VERSION:=0.2.1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0
 PKG_MAINTAINER:=NCHU Network Authentication contributors
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # =============================================================================
-# run-action.sh -- 用「独立进程」跑一个动作脚本（apply/dial/hangup/relay/diag）
+# run-action.sh -- 用「独立进程」跑一个动作脚本（apply/dial/hangup/diag）
 #
 # 与 run.sh 里直接 source status.sh 不同：动作脚本在真机上就是一个独立进程，
 # 而且部分 sh 实现在「子 shell + 重定向 + 后台子进程」组合下会出怪问题

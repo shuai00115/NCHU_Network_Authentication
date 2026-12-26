@@ -2,8 +2,9 @@
 # /etc/config/srun -- Srun（NCHU）校园网认证配置
 #
 # 唯一的人工配置入口；运行期文件由 /usr/libexec/srun/apply.sh 生成：
-#   /etc/srun.account（0600）  /etc/srun.realm  /etc/srun.identity
-#   /etc/srun.enabled  /etc/srun.manual
+#   /etc/srun.account（0600） /etc/srun.realm /etc/srun.identity
+#   /etc/srun.wan-iface /etc/srun.log-file /
+#   /etc/srun.enabled /etc/srun.manual
 # 修改后执行：
 #   /usr/libexec/srun/apply.sh        # 把 UCI 同步到运行期文件
 #   /etc/init.d/srun restart          # 需要重拨时
@@ -13,8 +14,9 @@
 # =============================================================================
 
 config srun 'main'
-	# 总开关。0 时不改写 CHAP Name（等价于删除 /etc/srun.enabled）
-	option enabled '1'
+	# 总开关。全新安装默认 0：未填写有效账号并由用户启用前，不会接管 pppd。
+	# 0 时（或账号无效时）wrapper 对目标接口也原样透传。
+	# enabled 由 90_srun 首次初始化，避免覆盖旧脚本的 srun.enabled 标记。
 
 	# 原始账号的本地部分（不含 @/#，不是 token，也不包含 realm）。
 	# 真正的现场账号只留在路由器，不要提交到仓库、日志或诊断输出。
@@ -39,28 +41,11 @@ config srun 'main'
 	# wrapper 写入的拨号记录文件（只有时间、counter、长度、identity、realm）
 	option log_file '/tmp/srun-pppd.log'
 
-	# PPPoE 所在的 network 接口名
+	# PPPoE 所在的 network 接口名（必须是 /etc/config/network 中存在且 proto=pppoe 的接口）。
+	# wrapper 只匹配 pppd 的 ipparam=<此接口名>；其它 PPP/PPPoE/VPN 连接不受影响。
 	option wan_iface 'wan'
 
 config compat 'compat'
-	# 自动把 realm 的后缀写进 dnsmasq rebind_domain 白名单
+	# 自动维护 dnsmasq rebind_domain 白名单：只处理校园官方域 nchu.edu.cn，
+	# 只清理本插件添加并记录在 /etc/srun/rebind-managed 的条目。
 	option rebind_whitelist '1'
-
-	# 是否为「只有 AAAA 没有 A」的校内站点启用 IPv4->IPv6 中继
-	option relay_enabled '1'
-
-	# 中继地址块基址：第 i 个域名占用 base+(i-1)
-	# 只有一个域名时就是 192.168.1.53；必须避开 DHCP 池
-	option relay_base_ip '192.168.1.53'
-
-	# 中继绑定地址的接口（扩展项）
-	option relay_iface 'br-lan'
-
-	# 中继监听端口（扩展项）
-	option relay_ports '80 443'
-
-	# 解析 AAAA 用的校内 DNS（扩展项，绕开本机 dnsmasq 的 address 覆盖）
-	option relay_resolver '10.1.1.1'
-
-	# 每行一个域名；只放「没有 A 记录」的站点
-	list relay_domain 'www.nchu.edu.cn'

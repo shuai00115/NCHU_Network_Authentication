@@ -21,11 +21,12 @@
 START=95
 STOP=10
 
-EXTRA_COMMANDS="status heal dial"
+EXTRA_COMMANDS="status heal dial redial"
 EXTRA_HELP="
 	status  查看 wrapper / 时间 / 会话状态（等同 status.sh --text）
 	heal    重装 pppd wrapper 并下发配置（等同 apply.sh --heal）
 	dial    立即拨号（等同 dial.sh --force）
+	redial  断开并重新拨号（等同 redial.sh）
 "
 
 LIB=/usr/libexec/srun/lib.sh
@@ -56,42 +57,54 @@ supervise() {
 		log "已停用（UCI enabled=0）：不自愈、不拨号"
 		return 0
 	fi
+	if [ "$SRUN_CFG_ACTIVE" != 1 ]; then
+		log "已启用但账号/身份配置不完整：不进入对时闸门、不拨号、不安装 wrapper"
+		return 0
+	fi
 
 	# ---- 1. wrapper 自愈 + 把 UCI 下发到 /etc/srun.*（apply.sh 幂等）----
 	_r=$(svc apply.sh --heal 2>/dev/null)
 	case "$_r" in
 		*'"ok":true'*) log "配置已下发，wrapper 已就绪" ;;
-		*) err "apply.sh --heal 失败：$_r" ;;
+		*) err "apply.sh --heal 失败：$_r"; return 1 ;;
 	esac
+	srun_cfg_load
 
 	# ---- 2. 对时闸门 ----
+	_time_ready=1
 	if [ "$SRUN_CFG_REQUIRE_TIME" = 1 ]; then
 		_waited=0
 		while ! srun_time_ok; do
 			if [ "$_waited" -ge "$SRUN_CFG_WAIT_SECONDS" ] 2>/dev/null; then
-				err "等待时间同步超过 ${SRUN_CFG_WAIT_SECONDS}s（当前：$(date)），仍然继续"
+				_time_ready=0
+				err "等待时间可信范围超过 ${SRUN_CFG_WAIT_SECONDS}s（当前：$(date)）；本次不自动拨号（require_time=1 仍拦截）"
 				break
 			fi
-			[ "$_waited" -eq 0 ] && log "系统时间未同步（$(date)），等待 NTP..."
+			[ "$_waited" -eq 0 ] && log "系统时间未通过完整日期/epoch 可信范围（$(date)），等待时间校正（NTP）..."
 			sleep "$STEP"
 			_waited=$((_waited + STEP))
 		done
-		srun_time_ok && log "时间已就绪：$(srun_now_ts)"
+		if [ "$_time_ready" = 1 ]; then log "时间已通过可信范围（$(srun_now_ts)；范围检查不等于已确认 NTP 同步）"; fi
 	else
-		log "require_time=0：不等对时，直接继续（当前 $(date)）"
+		log "require_time=0：跳过时间范围闸门，不等待时间（当前 $(date)）"
 	fi
 
-	# ---- 3. 拨号时机 ----
+	# ---- 3. 拨号时机（只在服务启动时尝试一次，不是持续断线重连服务）----
 	if [ "$SRUN_CFG_AUTODIAL" = 1 ]; then
-		log "自动模式：触发拨号（${SRUN_CFG_WAN_IFACE}）"
-		_r=$(svc dial.sh 2>/dev/null)
-		case "$_r" in
-			*'"ok":true'*) log "拨号已触发：$_r" ;;
-			*) err "拨号被拒绝：$_r" ;;
-		esac
+		if [ "$_time_ready" != 1 ]; then
+			log "autodial=1 但时间未通过可信范围：跳过本次自动拨号"
+		elif [ "$SRUN_CFG_ACTIVE" = 1 ]; then
+			log "自动模式：启动时触发一次拨号（${SRUN_CFG_WAN_IFACE}）"
+			_r=$(svc dial.sh 2>/dev/null)
+			case "$_r" in
+				*'"ok":true'*) log "拨号请求结果（未确认认证成功）：$_r" ;;
+				*) err "拨号被拒绝：$_r" ;;
+			esac
+		else
+			log "autodial=1 但账号/配置未生效：不拨号"
+		fi
 	else
-		log "手动模式（autodial=0）：不自动拨号"
-		log "  可用：/etc/init.d/srun dial   或状态页「立即拨号」"
+		log "手动模式（autodial=0）：不自动拨号；保存配置/启用后由状态页按钮触发"
 	fi
 }
 
@@ -124,4 +137,8 @@ heal() {
 
 dial() {
 	svc dial.sh --force
+}
+
+redial() {
+	svc redial.sh --wait 5
 }

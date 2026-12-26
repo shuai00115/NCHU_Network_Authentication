@@ -1,3 +1,15 @@
+# 南昌航空大学官网访问排查
+
+1. 用 Windows 电脑连宿舍 OpenWrt，确认校园网已拨号，其他站点可以打开。先保持路由器、中继和 DNS 设置不变，记录浏览器访问 https://www.nchu.edu.cn/ 时的表现。
+2. 双击 [Check-NCHU.cmd](Check-NCHU.cmd)，按 1 选择宿舍网络。按 2 可在手机热点上做对照。无需管理员权限。启动器仅对本次 PowerShell 进程指定执行策略，不永久更改系统设置。
+3. 等待测试完成，查看 reports 目录下的 NCHU-Dorm-日期时间-进程号.txt。需要协助时提供报告和浏览器报错即可。报告含官网解析地址、目标 IP 和测试时间，可在分享前检查。
+
+脚本 [Test-NchuWebsite.ps1](Test-NchuWebsite.ps1) 比较系统、网关和公共 DNS。宿舍模式额外询问插件默认的校园 DNS 候选 10.1.1.1。公共查询使用 Google DoH，不可用时尝试 223.5.5.5。查询超时不能证明没有 A 记录。
+
+脚本通过 curl 分别测试自动选择、IPv4、IPv6 和指定官网 IPv4。指定地址时保留域名和证书校验，218.65.113.252 只作为热点实测的历史对照。脚本不会修改 hosts、登录路由器、读取拨号凭据或抓包。若系统路径返回私网地址，可能经过中继。若指定公网 IPv4 成功而系统 IPv4 失败，应优先检查本地解析与中继。测试不会检查路由器内部状态，也无法绕过 VPN 的系统级路由。
+
+---
+
 # Windows 自带 PPPoE 测试 S4 完整用户名
 
 > **历史验证工具，已停止作为现行方案**：这里记录 2026-11-21 对旧抓包/旧 username 的 Windows 测试，使用过完整 Name/固定 token 和 counter 实验。其协议解释（固定 token、固定 411、固定 43）已被 [docs/09-windows-client-analysis-and-refactor.md](../../docs/09-windows-client-analysis-and-refactor.md) 更正；不得把其中步骤当作现在的用户名生成方法或继续收集真实账号。新模型请使用共享 codec。
