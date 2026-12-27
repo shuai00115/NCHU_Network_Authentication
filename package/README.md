@@ -1,9 +1,9 @@
 # srun-core / luci-app-srun（v0.2.1-2）
 
-> 本版移除了官网 IPv6 中继，保留原生 IPv6 状态与校园 DNS 例外。旧版用户请先看[升级与旧规则清理](../docs/15-v0.2.1-2-direct-dns.md)。
+> 本版移除了官网 IPv6 中继，保留原生 IPv6 状态与校园 DNS 例外。旧版用户请先看[升级与旧规则清理](../docs/guides/dns-migration.md)。
 
-> 上一版修复与验收见 [docs/14](../docs/14-v0.2.1-repair-plan.md)。初版说明见 [docs/12-v0.2.1-stability-fixes.md](../docs/12-v0.2.1-stability-fixes.md)
-> 协议与重构依据：[docs/09-windows-client-analysis-and-refactor.md](../docs/09-windows-client-analysis-and-refactor.md)
+> 上一版修复与验收见 [修复与验收](../docs/history/v0.2.1/repair-plan.md)。初版说明见 [首轮交付记录](../docs/history/v0.2.1/implementation.md)
+> 协议与重构依据：[Windows 客户端分析](../docs/research/windows-client.md)
 
 ## 1. 当前实现
 
@@ -26,19 +26,22 @@ package/
 │   │   ├── etc/config/srun         # UCI schema（0600）
 │   │   ├── etc/uci-defaults/90_srun
 │   │   ├── etc/init.d/srun
-│   │   └── usr/libexec/srun/
-│   │       ├── codec.sh            # 唯一编码器
-│   │       ├── lib.sh apply.sh status.sh diag.sh
-│   │       ├── dial.sh hangup.sh redial.sh
-│   │       ├── migrate.sh          # --check/--confirm/--rollback
-│   │       └── uninstall.sh        # prerm 的安全 pppd 恢复
+│   │   ├── usr/libexec/srun/
+│   │   │   ├── codec.sh            # 唯一编码器
+│   │   │   ├── lib.sh apply.sh status.sh diag.sh
+│   │   │   ├── dial.sh hangup.sh redial.sh
+│   │   │   ├── migrate.sh          # --check/--confirm/--rollback
+│   │   │   └── uninstall.sh        # prerm 的安全 pppd 恢复
+│   │   └── usr/share/srun/
+│   │       ├── pppd-wrapper.sh     # 由 /usr/sbin/pppd 调用
+│   │       └── collect-diag.sh     # 路由器诊断采集
 │   └── test/                       # run.sh + 5 个子套件
 └── luci-app-srun/
     ├── htdocs/luci-static/resources/view/srun/{config,status,diag}.js
     └── root/usr/share/{luci/menu.d,rpcd/acl.d}/luci-app-srun.json
 ```
 
-`router/route-a/pppd-wrapper.sh` 与 `router/diagnostics/collect-diag.sh` 由 `build-ipk.js`/`deploy.ps1` 引用为 /usr/share/srun，不另存重复源码。`redial.sh` 与 `uninstall.sh` 在 srun-core files 树中，当前 IPK 已包含。
+`srun-core/files/` 是自包含的正式运行源码树；`build-ipk.js` 与 Makefile 均直接打包该目录，`pppd-wrapper.sh` 与 `collect-diag.sh` 自动安装到 `/usr/share/srun/`，不再存放在 `router/`，也不另存重复源码。`redial.sh` 与 `uninstall.sh` 也在其中，当前 IPK 已包含。
 
 ## 3. 安装 / 升级 / 卸载
 

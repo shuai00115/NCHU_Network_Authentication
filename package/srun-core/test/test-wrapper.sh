@@ -4,8 +4,9 @@
 
 TESTDIR=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$TESTDIR/../../.." && pwd)
-WRAPPER=$ROOT/router/route-a/pppd-wrapper.sh
-CODEC=$(cd "$TESTDIR/../files/usr/libexec/srun" && pwd)/codec.sh
+FILES=$(cd "$TESTDIR/../files" && pwd)
+WRAPPER=$FILES/usr/share/srun/pppd-wrapper.sh
+CODEC=$FILES/usr/libexec/srun/codec.sh
 WORK=${WORK:-${TMPDIR:-/tmp}/srun-test}
 T=$WORK-wrapper-$$
 DATE_COUNT=$T/date.count

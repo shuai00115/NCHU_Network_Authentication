@@ -31,11 +31,15 @@ define Package/srun-core/conffiles
 endef
 
 define Package/srun-core/install
-	$(INSTALL_DIR) $(1)/
-	$(CP) ./files/* $(1)/
+	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults
+	$(INSTALL_CONF) ./files/etc/config/srun $(1)/etc/config/srun
+	$(INSTALL_BIN) ./files/etc/init.d/srun $(1)/etc/init.d/srun
+	$(INSTALL_BIN) ./files/etc/uci-defaults/90_srun $(1)/etc/uci-defaults/90_srun
+	$(INSTALL_DIR) $(1)/usr/libexec/srun $(1)/usr/share/srun
+	$(INSTALL_BIN) ./files/usr/libexec/srun/*.sh $(1)/usr/libexec/srun/
+	$(INSTALL_BIN) ./files/usr/share/srun/pppd-wrapper.sh ./files/usr/share/srun/collect-diag.sh $(1)/usr/share/srun/
 endef
 
-# 当前离线发行以 package/build-ipk.js 为准（它会从 router/ 引入 wrapper 与 collect-diag）。
-# files/ 已含 codec.sh、migrate.sh 和当前 init.d/srun。
+# 与离线打包器共用 files/，使用安装宏指定权限，避免依赖 Git 检出时的执行位。
 
 $(eval $(call BuildPackage,srun-core))

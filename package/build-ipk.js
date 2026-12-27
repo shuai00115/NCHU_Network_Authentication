@@ -166,10 +166,7 @@ var PACKAGES = [
 		postinst: POSTINST_CORE,
 		prerm: PRERM_CORE,
 		trees: [{ src: path.join(REPO, 'package/srun-core/files'), prefix: '' }],
-		files: [
-			{ src: path.join(REPO, 'router/route-a/pppd-wrapper.sh'), dst: '/usr/share/srun/pppd-wrapper.sh', mode: 493 },
-			{ src: path.join(REPO, 'router/diagnostics/collect-diag.sh'), dst: '/usr/share/srun/collect-diag.sh', mode: 493 }
-		]
+		files: []
 	},
 	{
 		name: 'luci-app-srun',
@@ -374,9 +371,10 @@ console.log('容器格式: ' + FORMAT + '   输出: ' + OUT);
 PACKAGES.forEach(function (pkg) {
 	var files = collect(pkg);
 	if (pkg.name === 'srun-core') {
-		var required = ['/usr/libexec/srun/codec.sh', '/usr/libexec/srun/migrate.sh', '/usr/libexec/srun/redial.sh', '/usr/libexec/srun/uninstall.sh', '/usr/share/srun/pppd-wrapper.sh', '/etc/uci-defaults/90_srun'];
+		var required = ['/usr/libexec/srun/codec.sh', '/usr/libexec/srun/migrate.sh', '/usr/libexec/srun/redial.sh', '/usr/libexec/srun/uninstall.sh', '/usr/share/srun/pppd-wrapper.sh', '/usr/share/srun/collect-diag.sh', '/etc/uci-defaults/90_srun'];
 		required.forEach(function (dst) {
-			if (!files.some(function (f) { return f.dst === dst; })) throw new Error('srun-core 缺少必需文件: ' + dst);
+			var matches = files.filter(function (f) { return f.dst === dst; });
+			if (matches.length !== 1 || matches[0].mode !== 493) throw new Error('srun-core 必需脚本必须唯一且权限为 0755: ' + dst);
 		});
 		var cfg = files.filter(function (f) { return f.dst === '/etc/config/srun'; })[0];
 		if (!cfg || cfg.mode !== 384) throw new Error('/etc/config/srun 必须是 0600');

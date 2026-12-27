@@ -11,7 +11,7 @@ WORK=./.tmp-test sh package/srun-core/test/run.sh
 KEEP=1 WORK=./.tmp-test sh package/srun-core/test/run.sh   # 保留夹具
 ```
 
-test-ipk.js 自动在临时目录打包，检查两个包均无中继代码，并提取核心包的 postinst。用本地替身核对正常安装、镜像构建和三个失败点的执行顺序、退出状态与日志。它使用 Node.js 和 tar，在 Windows 上调用 BusyBox。测试结束后清理本次临时目录，保留已有安装包。
+test-ipk.js 将打包器和两个包的发行源码复制到独立目录构建，逐字节核对核心包内的 pppd-wrapper.sh 和 collect-diag.sh，检查两个包均无中继代码，并提取核心包的 postinst。用本地替身核对正常安装、镜像构建和三个失败点的执行顺序、退出状态与日志。测试使用 Node.js 18 或更高版本及 tar，在 Windows 上调用 BusyBox。测试结束后清理本次临时目录，保留已有安装包。
 
 Windows 上 /tmp 不可写或权限位不生效时，必须给唯一可写的 `WORK`。统一入口依次运行：
 
@@ -48,4 +48,4 @@ repair-cases.sh 由 test-v021.sh 加载，新增 9 组、64 项断言。使用 R
 
 - Windows BusyBox 的 argv 跨进程边界会丢 CR：wrapper 测试只在 Windows 对捕获 argv 的 CR 归一并减长度；codec 精确字节断言仍严格。Linux CI 保持严格逐字节。
 - Windows 的 chmod 不生效（stat 仍可能 664），所以**没有**用真实 stat 断言 0600/0700；只断言代码请求的 chmod 模式与临时文件清理。实际权限位由 Ubuntu CI/真机验证。IPK 的 tar header 模式另由构建校验。
-- 覆盖为 mock 行为，不等于真实 netifd/pppd/局域网/认证服务器或 LuCI 浏览器验证；这些未在本次环境执行，见 [修复与验收清单](../../../docs/14-v0.2.1-repair-plan.md)。
+- 覆盖为 mock 行为，不等于真实 netifd/pppd/局域网/认证服务器或 LuCI 浏览器验证；这些未在本次环境执行，见 [修复与验收清单](../../../docs/history/v0.2.1/repair-plan.md)。

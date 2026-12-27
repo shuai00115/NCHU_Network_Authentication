@@ -1,27 +1,17 @@
-# 南昌航空大学官网访问排查
-
-1. 用 Windows 电脑连宿舍 OpenWrt，确认校园网已拨号，其他站点可以打开。先保持路由器、中继和 DNS 设置不变，记录浏览器访问 https://www.nchu.edu.cn/ 时的表现。
-2. 双击 [Check-NCHU.cmd](Check-NCHU.cmd)，按 1 选择宿舍网络。按 2 可在手机热点上做对照。无需管理员权限。启动器仅对本次 PowerShell 进程指定执行策略，不永久更改系统设置。
-3. 等待测试完成，查看 reports 目录下的 NCHU-Dorm-日期时间-进程号.txt。需要协助时提供报告和浏览器报错即可。报告含官网解析地址、目标 IP 和测试时间，可在分享前检查。
-
-脚本 [Test-NchuWebsite.ps1](Test-NchuWebsite.ps1) 比较系统、网关和公共 DNS。宿舍模式额外询问插件默认的校园 DNS 候选 10.1.1.1。公共查询使用 Google DoH，不可用时尝试 223.5.5.5。查询超时不能证明没有 A 记录。
-
-脚本通过 curl 分别测试自动选择、IPv4、IPv6 和指定官网 IPv4。指定地址时保留域名和证书校验，218.65.113.252 只作为热点实测的历史对照。脚本不会修改 hosts、登录路由器、读取拨号凭据或抓包。若系统路径返回私网地址，可能经过中继。若指定公网 IPv4 成功而系统 IPv4 失败，应优先检查本地解析与中继。测试不会检查路由器内部状态，也无法绕过 VPN 的系统级路由。
-
----
-
 # Windows 自带 PPPoE 测试 S4 完整用户名
 
-> **历史验证工具，已停止作为现行方案**：这里记录 2026-11-21 对旧抓包/旧 username 的 Windows 测试，使用过完整 Name/固定 token 和 counter 实验。其协议解释（固定 token、固定 411、固定 43）已被 [docs/09-windows-client-analysis-and-refactor.md](../../docs/09-windows-client-analysis-and-refactor.md) 更正；不得把其中步骤当作现在的用户名生成方法或继续收集真实账号。新模型请使用共享 codec。
+> 官网连通性检查已移至[网络诊断工具](../diagnostics/README.md)。历史测试报告仍保存在本机原目录。
 
-> **2026-11-21 实测结果：** <code>timeofday</code> 当前 counter 登录成功；固定 <code>00000</code> 和旧 counter 失败（E2531: User not found）。服务器确实校验 counter。详见 [04-windows-test-results.md](../../captures/reports/04-windows-test-results.md)。
+> **历史验证工具，已停止作为现行方案**：这里记录 2026-11-21 对旧抓包/旧 username 的 Windows 测试，使用过完整 Name/固定 token 和 counter 实验。其协议解释（固定 token、固定 411、固定 43）已被 [Windows 客户端分析](../../docs/research/windows-client.md) 更正；不得把其中步骤当作现在的用户名生成方法或继续收集真实账号。新模型请使用共享 codec。
+
+> **2026-11-21 实测结果：** <code>timeofday</code> 当前 counter 登录成功；固定 <code>00000</code> 和旧 counter 失败（E2531: User not found）。服务器确实校验 counter。详见 [04-windows-test-results.md](../../docs/research/captures/04-windows-test-results.md)。
 
 这个目录用来做两件事：
 
 1. 用 Windows 自带 PPPoE 拨号，发送抓包里那个 **带 CRLF 的完整 CHAP Name**；
 2. 用固定/当前的 5 位 counter，测试服务器是否校验 counter。
 
-> 注意：CHAP Name、token、抓包都属于账号相关敏感信息。  
+> 注意：CHAP Name、token、抓包都属于账号相关敏感信息。
 > 本目录下的 <code>.secrets/</code> 保存的是从抓包提取的完整用户名（Base64），不要上传、不要提交到 Git、测试完删除。
 
 ---
@@ -80,8 +70,8 @@ python .\extract-name.py ..\..\captures\pcaps\02-second-success-2026-11-04.pcapn
 
 也可以手动从 Wireshark 复制，但 CRLF 很容易丢，建议用脚本。
 
-> **重要：不要用几天前抓包02 的 counter 直接做登录基线。**  
-> counter 可能是时间窗口的一部分，旧值可能已经过期。正式测试前，请先用深澜客户端**重新登录一次**，抓一份当前的成功包，再对它运行 extractor。  
+> **重要：不要用几天前抓包02 的 counter 直接做登录基线。**
+> counter 可能是时间窗口的一部分，旧值可能已经过期。正式测试前，请先用深澜客户端**重新登录一次**，抓一份当前的成功包，再对它运行 extractor。
 > 抓包02 只适合用来验证脚本和 Name 结构。
 
 ---
@@ -102,7 +92,7 @@ python .\extract-name.py ..\..\captures\pcaps\02-second-success-2026-11-04.pcapn
 
 ## 4. 基线测试：完整 Name + 当前 counter
 
-抓包04 的 counter 是 <code>12288</code>（对应 20:39:36），现在已经过期。  
+抓包04 的 counter 是 <code>12288</code>（对应 20:39:36），现在已经过期。
 token 和 realm 已经固定，不需要再抓包；直接用已校准的 <code>timeofday</code> 模式生成当前 counter：
 
 ~~~powershell
@@ -115,7 +105,7 @@ token 和 realm 已经固定，不需要再抓包；直接用已校准的 <code>
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Test-SrunPppoe.ps1 -ConnectionName SrunTest -Mode timeofday
 ~~~
 
-> 如果你桌面上的脚本还是旧版，可能不认识 <code>-Mode timeofday</code>，或者日志里仍然是 <code>mode: exact</code>。  
+> 如果你桌面上的脚本还是旧版，可能不认识 <code>-Mode timeofday</code>，或者日志里仍然是 <code>mode: exact</code>。
 > 这时请直接使用工作区里的脚本，或把工作区的 <code>Test-SrunPppoe.ps1</code> 复制到桌面目录。
 
 它会把 counter 替换为：
@@ -149,8 +139,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Test-SrunPppoe.ps1 -Connec
 - 只拨号一次，不循环重试；
 - 把结果写入 <code>test-log.txt</code>（不记录密码和完整 Name）。
 
-> **如果只看到 `Password (hidden; not logged):`，说明脚本还在等你输入密码，并没有拨号。**  
-> 密码输入不会回显；输入后回车，脚本才会显示 `Type YES to dial`。  
+> **如果只看到 `Password (hidden; not logged):`，说明脚本还在等你输入密码，并没有拨号。**
+> 密码输入不会回显；输入后回车，脚本才会显示 `Type YES to dial`。
 > 在输入 `YES` 之前，确保 Wireshark 已经开始抓包。
 
 如果成功，说明：
@@ -175,7 +165,7 @@ counter = (本地当天秒数 + 411) & 0xFFFFF
 .\Test-SrunPppoe.ps1 -ConnectionName SrunTest -Mode timeofday
 ~~~
 
-它会把 counter 替换成当前时刻按上述公式算出的值。  
+它会把 counter 替换成当前时刻按上述公式算出的值。
 注意：基线测试应该用 fresh capture 的 <code>exact</code>，不要一上来用公式。
 
 
@@ -263,7 +253,7 @@ ppp.protocol == 0xc223
 E2531: User not found.
 ~~~
 
-说明服务器没有把这次 Name 映射到用户。常见原因是 **counter 已经过期**。  
+说明服务器没有把这次 Name 映射到用户。常见原因是 **counter 已经过期**。
 先用 <code>-Mode timeofday</code> 发当前 counter 重试；不要继续用旧 counter。
 
 ### 6.4 rasdial 错误码
@@ -319,7 +309,7 @@ E2531: User not found.
 
 ## 9. 如果 Windows 无法发送 CRLF
 
-这是完全可能的结果。Windows RAS 可能把用户名里的控制字符规范化/截断。  
+这是完全可能的结果。Windows RAS 可能把用户名里的控制字符规范化/截断。
 如果抓包显示 Name 被截断，Windows 自带 PPPoE 就无法作为最终验证手段；这时需要：
 
 - 在 Linux/OpenWrt 上用 <code>pppd</code> + 一个很小的插件设置 <code>our_name</code>；

@@ -6,14 +6,16 @@
 
 **当前版本 0.2.1-2（移除官网 IPv6 中继）**
 
-> 旧版用户升级前请看[官网直连与旧规则清理](docs/15-v0.2.1-2-direct-dns.md)。若官网仍解析到 `192.168.1.53`，仅安装新包无法恢复直连。
+> 旧版用户升级前请看[官网直连与旧规则清理](docs/guides/dns-migration.md)。若官网仍解析到 `192.168.1.53`，仅安装新包无法恢复直连。
 
 **目标环境：Redmi AX3000 · OpenWrt 21.02.7 · ipq50xx · pppd 2.4.8 · CHAP-MD5**
 
-已在宿舍路由器上完成安装，确认校园官网可以正常打开。多接口拨号和卸载恢复仍待专项验证，详见 [v0.2.1 更新说明](docs/16-v0.2.0-to-v0.2.1-changelog.md)。
+已在宿舍路由器上完成安装，确认校园官网可以正常打开。多接口拨号和卸载恢复仍待专项验证，详见 [v0.2.1 更新说明](CHANGELOG.md)。
 
 > 仅用于本人账号的合法接入，不绕过计费、限速、配额或设备限制。
 > 本项目使用 AI 辅助编程；结论以源码、离线回归和实际证据为准。
+
+[文档导航](docs/README.md) · [安装指南](docs/guides/installation.md) · [诊断工具](tools/README.md) · [更新日志](CHANGELOG.md)
 
 ## v0.2.1 重点
 
@@ -26,7 +28,7 @@
 - **状态诚实**：区分接口 up / PPPoE 会话 / IPv4 获取 / 认证未确认，不再仅凭 WAN up 宣称已认证；`require_time` 是完整日期/epoch 范围检查，不等于已确认 NTP。
 - **ACL 收紧**：只读权限只能 exec `status.sh`/`diag.sh`；apply/dial/hangup/redial/migrate 仅在写权限；移除无用的 `network.interface.wan` ubus 授权和直接文件读取。
 
-0.2.1-1 的修复背景见 [审查记录](docs/13-v0.2.1-code-review.md) 和 [修复与真机验收清单](docs/14-v0.2.1-repair-plan.md)。第一轮交付记录见 [docs/12-v0.2.1-stability-fixes.md](docs/12-v0.2.1-stability-fixes.md)。
+0.2.1-1 的修复背景见 [审查记录](docs/history/v0.2.1/code-review.md) 和 [修复与真机验收清单](docs/history/v0.2.1/repair-plan.md)。第一轮交付记录见 [首轮交付记录](docs/history/v0.2.1/implementation.md)。
 
 ## 认证名称（未变更）
 
@@ -158,24 +160,22 @@ Windows BusyBox 统一入口已跑通 776 项离线断言。另用 node package/
 
 ## 已知限制（v0.2.1）
 
-- 未在真实 Redmi AX3000 上执行本轮安装/重拨/升级；所有结论来自离线 mock 回归和静态源码检查。
+- 用户已确认安装和官网访问。多接口重拨、重启后解析和卸载恢复等项目仍需[专项验证](docs/development/roadmap.md)。
 - 认证状态未确认：本版本不查询认证服务器，页面只显示接口/PPPoE/IPv4 网络层结果，`connected` 不是“认证已通过”的断言。
 - `autodial=1` 是启动时一次尝试，不是常驻断线重连；无 RTC 时仍需时间闸门；范围检查不等于 NTP 同步证明。
 - 自定义 WAN 依赖 OpenWrt 21.02 `ipparam`，其它系统可能全部透传；只支持单个选定的 PPPoE 接口。
 - DNS 自动白名单仅 `nchu.edu.cn`；其它 realm 需手工确认维护。
 - 保留原生 IPv6 状态和校园域名 DNS 例外。诊断页会提示官网静态 DNS 覆盖。
 - Makefile 仍未用 OpenWrt SDK 验证；发行构建以 `node package/build-ipk.js` 为准。根文件 ACL 收紧需在真实 LuCI 以非 root 账户验证。
-- 旧版 0.2.0 历史真机结果不能替代 v0.2.1 真机验证；待验证清单见新文档。
 
 ## 文档与安全
 
-- [官网直连与旧规则清理](docs/15-v0.2.1-2-direct-dns.md) — 0.2.1-2 升级步骤
-- [docs/12-v0.2.1-stability-fixes.md](docs/12-v0.2.1-stability-fixes.md) — 本轮根因/实现/测试/真机清单
+- [官网直连与旧规则清理](docs/guides/dns-migration.md) — 0.2.1-2 升级步骤
+- [排查指南](docs/guides/troubleshooting.md) · [历史记录](docs/history/README.md)
 - [package/README.md](package/README.md) — UCI/接口契约/迁移/卸载
 - [package/srun-core/test/README.md](package/srun-core/test/README.md) — 测试指南
-- [docs/09-windows-client-analysis-and-refactor.md](docs/09-windows-client-analysis-and-refactor.md) — 账号编码权威依据（历史协议结论已更正）
-- [docs/06-pitfalls.md](docs/06-pitfalls.md) — 排错方法论
-- [docs/00-project-handbook.md](docs/00-project-handbook.md) — 项目手册（历史章节保留）
+- [Windows 客户端分析](docs/research/windows-client.md) — 账号编码权威依据（历史协议结论已更正）
+- [项目架构](docs/development/architecture.md) — 项目手册（历史章节保留）
 
 - 仓库不含真实账号、token、密码或原始抓包；测试只用合成数据。`private/`、pcap、`.secrets/`、诊断原文等已被 .gitignore 忽略；不要上传或提交。
 - 原始账号在 UCI（0600）、运行期 account（0600）；迁移备份目录 0700；状态 JSON/诊断/日志不输出账号、encoded、完整 Name 或密码。

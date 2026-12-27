@@ -49,7 +49,6 @@ if (-not $PSScriptRoot) {
 }
 
 $PkgDir = $PSScriptRoot
-$RepoRoot = Split-Path -Parent $PkgDir
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 $LF = [string][char]10
 $CRLF = [string][char]13 + [string][char]10
@@ -75,6 +74,12 @@ function Get-TreeEntries([string]$localBase, [string]$remoteBase) {
 function Get-CoreEntries() {
     $base = Join-Path $PkgDir 'srun-core/files'
     $resolved = (Resolve-Path -LiteralPath $base).Path
+    foreach ($scriptName in @('pppd-wrapper.sh', 'collect-diag.sh')) {
+        $required = Join-Path $resolved "usr/share/srun/$scriptName"
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+            throw "缺少源文件：$required"
+        }
+    }
     $list = @()
     Get-ChildItem -LiteralPath $resolved -Recurse -File | ForEach-Object {
         $rel = $_.FullName.Substring($resolved.Length).Replace($Sep, '/')
@@ -90,8 +95,6 @@ function Get-CoreEntries() {
 $entries = @()
 if ($Part -eq 'core' -or $Part -eq 'all') {
     $entries += Get-CoreEntries
-    $entries += (New-Entry (Join-Path $RepoRoot 'router/route-a/pppd-wrapper.sh') '/usr/share/srun/pppd-wrapper.sh' '755' $false)
-    $entries += (New-Entry (Join-Path $RepoRoot 'router/diagnostics/collect-diag.sh') '/usr/share/srun/collect-diag.sh' '755' $false)
 }
 if ($Part -eq 'luci' -or $Part -eq 'all') {
     $entries += Get-TreeEntries (Join-Path $PkgDir 'luci-app-srun/htdocs') '/www'

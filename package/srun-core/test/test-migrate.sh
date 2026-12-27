@@ -8,7 +8,7 @@ ACTDIR=$FILES/usr/libexec/srun
 LIB=$ACTDIR/lib.sh
 CODEC=$ACTDIR/codec.sh
 ROOT=$(cd "$TESTDIR/../../.." && pwd)
-WRAPPER=$ROOT/router/route-a/pppd-wrapper.sh
+WRAPPER=$FILES/usr/share/srun/pppd-wrapper.sh
 WORK=${WORK:-${TMPDIR:-/tmp}/srun-test}
 PASSED=0; FAILED=0; SC=''; D=''; OUT=''; RC=0
 ok() { PASSED=$((PASSED+1)); printf 'ok    %-17s %s\n' "$SC" "$*"; }

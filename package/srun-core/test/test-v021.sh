@@ -13,7 +13,7 @@ ACTDIR=$FILES/usr/libexec/srun
 LIB=$ACTDIR/lib.sh
 CODEC=$ACTDIR/codec.sh
 ROOT=$(cd "$TESTDIR/../../.." && pwd)
-WRAPPER=$ROOT/router/route-a/pppd-wrapper.sh
+WRAPPER=$FILES/usr/share/srun/pppd-wrapper.sh
 WORK=${WORK:-${TMPDIR:-/tmp}/srun-test}
 BASE=$WORK/v021
 mkdir -p "$BASE" || exit 1

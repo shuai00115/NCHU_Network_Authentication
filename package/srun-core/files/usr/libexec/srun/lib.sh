@@ -9,7 +9,7 @@
 #   2) 任何函数都不输出完整账号 / encoded / password；日志只出现 counter 与长度。
 #   3) 普通配置以 UCI 为唯一人工来源；未迁移的旧现场由 legacy_pending 保留原状。
 #   4) 不用 set -e / set -u：单项检查失败只能降级为 warning
-#      （router/diagnostics/collect-diag.sh 曾被 set -u 直接打断）。
+#      （collect-diag.sh 曾被 set -u 直接打断）。
 #   5) 所有内部命令都带 2>/dev/null 且只通过 $(...) 取值，
 #      保证内部输出不会漏进调用者 stdout（status.sh 的 stdout 必须是纯 JSON）。
 #

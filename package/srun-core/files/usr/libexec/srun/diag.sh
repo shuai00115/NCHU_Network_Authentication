@@ -256,7 +256,7 @@ if [ "$BUNDLE" = 1 ]; then
 		[ -f "$_p" ] && { _cd=$_p; break; }
 	done
 	if [ -z "$_cd" ]; then
-		chk bundle "诊断包" fail "找不到 collect-diag.sh" "把 router/diagnostics/collect-diag.sh 部署到 /usr/share/srun/"
+		chk bundle "诊断包" fail "找不到 collect-diag.sh" "把 collect-diag.sh 部署到 /usr/share/srun/"
 	else
 		BUNDLE_PATH="$SRUN_TMP/srun-diag-$(date +%Y%m%d-%H%M%S).txt"
 		( SITE1="$FIRST_DOMAIN" SITE2="" WAN_IFACE="$WAN_IFACE" OUT="$BUNDLE_PATH" sh "$_cd" ) >/dev/null 2>&1

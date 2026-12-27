@@ -15,10 +15,21 @@ function member(input, name) {
 }
 
 try {
-	execFileSync(process.execPath, [path.resolve(__dirname, '../../build-ipk.js'), '--out', root]);
+	// 只复制发行源码。仓库中的 router、archive 和旧 dist 都不能参与构建。
+	const src = path.resolve(__dirname, '../..');
+	const isolated = path.join(root, 'package');
+	for (const rel of ['build-ipk.js', 'srun-core/files', 'luci-app-srun/htdocs', 'luci-app-srun/root']) {
+		fs.cpSync(path.join(src, rel), path.join(isolated, rel), {recursive: true});
+	}
+	execFileSync(process.execPath, ['package/build-ipk.js', '--out', root], {cwd: root});
 	const packages = fs.readdirSync(root).filter(f => f.endsWith('.ipk'));
 	assert.equal(packages.length, 2);
 	const core = fs.readFileSync(path.join(root, packages.find(f => f.startsWith('srun-core_'))));
+	const payload = member(core, 'data.tar.gz');
+	for (const script of ['pppd-wrapper.sh', 'collect-diag.sh']) {
+		const rel = 'usr/share/srun/' + script;
+		assert.deepEqual(member(payload, rel), fs.readFileSync(path.join(src, 'srun-core/files', rel)), rel);
+	}
 	// Both archives must be free of the retired script, LuCI fields and RPC grants.
 	for (const file of packages) {
 		const ipk = fs.readFileSync(path.join(root, file));

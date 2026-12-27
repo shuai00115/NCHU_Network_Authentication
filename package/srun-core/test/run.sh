@@ -16,7 +16,7 @@ LIB=$ACTDIR/lib.sh
 STATUS=$ACTDIR/status.sh
 CODEC=$ACTDIR/codec.sh
 ROOT=$(cd "$TESTDIR/../../.." && pwd)
-WRAPPER=$ROOT/router/route-a/pppd-wrapper.sh
+WRAPPER=$FILES/usr/share/srun/pppd-wrapper.sh
 
 WORK=${WORK:-${TMPDIR:-/tmp}/srun-test}
 KEEP=${KEEP:-0}
